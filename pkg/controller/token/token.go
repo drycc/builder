@@ -131,9 +131,10 @@ func NewManager(client valkey.Client, opts ...Option) (*Manager, error) {
 // NewClientFromEnv constructs a valkey-go client from DRYCC_VALKEY_URL. The
 // URL follows the Drycc convention, e.g.
 //
-//	redis://:password@drycc-valkey:16379/2
+//	redis://username:password@drycc-valkey:16379/3
 //
-// Both redis:// and valkey:// schemes are accepted.
+// Both redis:// and valkey:// schemes are accepted. An empty username
+// (redis://:password@...) authenticates as the default user.
 func NewClientFromEnv() (valkey.Client, error) {
 	raw := os.Getenv("DRYCC_VALKEY_URL")
 	if raw == "" {

@@ -416,6 +416,26 @@ func TestNewClientFromURL(t *testing.T) {
 	c.Close()
 }
 
+func TestNewClientFromURL_CustomUsername(t *testing.T) {
+	mr := miniredis.RunT(t)
+	mr.RequireUserAuth("builder", "secret")
+
+	c, err := NewClientFromURL("redis://builder:secret@" + mr.Addr() + "/3")
+	require.NoError(t, err)
+	t.Cleanup(c.Close)
+	require.NoError(t, c.Do(context.Background(), c.B().Ping().Build()).Error())
+}
+
+func TestNewClientFromURL_DefaultUserCompatibility(t *testing.T) {
+	mr := miniredis.RunT(t)
+	mr.RequireAuth("secret")
+
+	c, err := NewClientFromURL("redis://:secret@" + mr.Addr() + "/3")
+	require.NoError(t, err)
+	t.Cleanup(c.Close)
+	require.NoError(t, c.Do(context.Background(), c.B().Ping().Build()).Error())
+}
+
 func TestNewClientFromEnv_MissingURL(t *testing.T) {
 	t.Setenv("DRYCC_VALKEY_URL", "")
 	_, err := NewClientFromEnv()
