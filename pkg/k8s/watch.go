@@ -47,8 +47,8 @@ func NewPodWatcher(c kubernetes.Clientset, ns, labelSelector string) *PodWatcher
 
 	pw.Store.Store, pw.Controller = cache.NewInformerWithOptions(cache.InformerOptions{
 		ListerWatcher: &cache.ListWatch{
-			ListFunc:  podListFunc(c, ns, labelSelector),
-			WatchFunc: podWatchFunc(c, ns, labelSelector),
+			ListWithContextFunc:  podListFunc(c, ns, labelSelector),
+			WatchFuncWithContext: podWatchFunc(c, ns, labelSelector),
 		},
 		ObjectType: &v1.Pod{},
 		Handler:    cache.ResourceEventHandlerFuncs{},
@@ -60,16 +60,16 @@ func NewPodWatcher(c kubernetes.Clientset, ns, labelSelector string) *PodWatcher
 // (ResourceVersion, AllowWatchBookmarks, SendInitialEvents, ...) and only
 // override LabelSelector. Overwriting options with a fresh metav1.ListOptions{}
 // here would break the WatchList path used by client-go >= v0.35.
-func podListFunc(c kubernetes.Clientset, ns, labelSelector string) func(options metav1.ListOptions) (runtime.Object, error) {
-	return func(options metav1.ListOptions) (runtime.Object, error) {
+func podListFunc(c kubernetes.Clientset, ns, labelSelector string) cache.ListWithContextFunc {
+	return func(ctx context.Context, options metav1.ListOptions) (runtime.Object, error) {
 		options.LabelSelector = labelSelector
-		return c.CoreV1().Pods(ns).List(context.TODO(), options)
+		return c.CoreV1().Pods(ns).List(ctx, options)
 	}
 }
 
-func podWatchFunc(c kubernetes.Clientset, ns, labelSelector string) func(options metav1.ListOptions) (watch.Interface, error) {
-	return func(options metav1.ListOptions) (watch.Interface, error) {
+func podWatchFunc(c kubernetes.Clientset, ns, labelSelector string) cache.WatchFuncWithContext {
+	return func(ctx context.Context, options metav1.ListOptions) (watch.Interface, error) {
 		options.LabelSelector = labelSelector
-		return c.CoreV1().Pods(ns).Watch(context.TODO(), options)
+		return c.CoreV1().Pods(ns).Watch(ctx, options)
 	}
 }
