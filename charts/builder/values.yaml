@@ -56,6 +56,10 @@ podAntiAffinityPreset:
 # see: https://kubernetes.io/docs/concepts/workloads/controllers/job/#ttl-mechanism-for-finished-jobs
 ttlSecondsAfterFinished: 21600
 
+config:
+  # Complete imagebuilder Job YAML. Empty uses files/job.yaml.
+  jobTemplate: ""
+
 # The following parameters will no longer use the built-in storage component.
 storageBucket: "registry"
 storageEndpoint: ""

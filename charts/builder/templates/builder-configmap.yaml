@@ -1,0 +1,13 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: builder-config
+  labels:
+    heritage: drycc
+data:
+  job.yaml: |
+    {{- if .Values.config.jobTemplate }}
+    {{- tpl .Values.config.jobTemplate . | nindent 4 }}
+    {{- else }}
+    {{- .Files.Get "files/job.yaml" | nindent 4 }}
+    {{- end }}

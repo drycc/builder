@@ -78,6 +78,9 @@ spec:
           - name: builder-ssh-private-keys
             mountPath: /var/run/secrets/drycc/builder/ssh
             readOnly: true
+          - name: builder-config
+            mountPath: /etc/builder
+            readOnly: true
       volumes:
         - name: controller-creds
           secret:
@@ -88,3 +91,6 @@ spec:
         - name: builder-ssh-private-keys
           secret:
             secretName: builder-ssh-private-keys
+        - name: builder-config
+          configMap:
+            name: builder-config

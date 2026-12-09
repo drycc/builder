@@ -1,0 +1,33 @@
+apiVersion: batch/v1
+kind: Job
+spec:
+  backoffLimit: 0
+  activeDeadlineSeconds: 3600
+  ttlSecondsAfterFinished: 21600
+  template:
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      nodeSelector: {}
+      containers:
+        - name: drycc-imagebuilder
+          imagePullPolicy: Always
+          securityContext:
+            privileged: true
+          resources:
+            requests:
+              cpu: 250m
+              memory: 512Mi
+              ephemeral-storage: 2Gi
+            limits:
+              cpu: "4"
+              memory: 8Gi
+              ephemeral-storage: 20Gi
+          volumeMounts:
+            - name: imagebuilder-config
+              mountPath: /etc/imagebuilder
+              readOnly: true
+      volumes:
+        - name: imagebuilder-config
+          configMap:
+            name: imagebuilder-config

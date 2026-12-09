@@ -1,0 +1,52 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+TMP_DIR="$(mktemp -d /tmp/builder-job-template.XXXXXX)"
+trap 'rm -rf "${TMP_DIR}"' EXIT
+
+assert_contains() {
+  local file="$1" text="$2"
+  if ! grep -Fq -- "${text}" "${file}"; then
+    echo "missing <${text}> in ${file}" >&2
+    exit 1
+  fi
+}
+
+mkdir -p "${TMP_DIR}/chart"
+cp -a "${REPO_ROOT}/charts/builder/." "${TMP_DIR}/chart/"
+helm dependency build "${TMP_DIR}/chart" > "${TMP_DIR}/dependency.log"
+helm lint "${TMP_DIR}/chart" --set global.ttlSecondsAfterFinished=21600 > "${TMP_DIR}/lint.log"
+helm template "${TMP_DIR}/chart" --set global.ttlSecondsAfterFinished=21600 > "${TMP_DIR}/default.yaml"
+
+assert_contains "${TMP_DIR}/default.yaml" "name: builder-config"
+assert_contains "${TMP_DIR}/default.yaml" "job.yaml: |"
+assert_contains "${TMP_DIR}/default.yaml" "activeDeadlineSeconds: 3600"
+assert_contains "${TMP_DIR}/default.yaml" "ttlSecondsAfterFinished: 21600"
+assert_contains "${TMP_DIR}/default.yaml" "automountServiceAccountToken: false"
+assert_contains "${TMP_DIR}/default.yaml" 'memory: 8Gi'
+assert_contains "${TMP_DIR}/default.yaml" 'ephemeral-storage: 20Gi'
+assert_contains "${TMP_DIR}/default.yaml" "mountPath: /etc/builder"
+assert_contains "${TMP_DIR}/default.yaml" "readOnly: true"
+
+cat > "${TMP_DIR}/override.yaml" <<'EOF'
+apiVersion: batch/v1
+kind: Job
+spec:
+  activeDeadlineSeconds: 42
+  template:
+    spec:
+      containers:
+        - name: drycc-imagebuilder
+          resources:
+            limits:
+              memory: 1Gi
+EOF
+
+helm template "${TMP_DIR}/chart" \
+  --set global.ttlSecondsAfterFinished=21600 \
+  --set-file config.jobTemplate="${TMP_DIR}/override.yaml" > "${TMP_DIR}/custom.yaml"
+assert_contains "${TMP_DIR}/custom.yaml" "activeDeadlineSeconds: 42"
+assert_contains "${TMP_DIR}/custom.yaml" 'memory: 1Gi'
+
+printf 'job template chart checks passed\n'
