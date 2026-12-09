@@ -4,8 +4,6 @@ env:
   value: "8092"
 - name: "EXTERNAL_PORT"
   value: "2223"
-- name: "TTL_SECONDS_AFTER_FINISHED"
-  value: "{{ .Values.global.ttlSecondsAfterFinished }}"
 {{- if (.Values.valkeyUrl) }}
 - name: DRYCC_VALKEY_URL
   value: "{{ .Values.valkeyUrl }}"
@@ -26,11 +24,6 @@ env:
 # Set GIT_LOCK_TIMEOUT to number of minutes you want to wait to git push again to the same repository
 - name: "GIT_LOCK_TIMEOUT"
   value: "30"
-- name: IMAGEBUILDER_IMAGE_PULL_POLICY
-  valueFrom:
-    configMapKeyRef:
-      name: imagebuilder-config
-      key: imagePullPolicy
 - name: "DRYCC_DEBUG"
   value: "false"
 - name: "POD_NAMESPACE"
@@ -166,8 +159,5 @@ env:
       name: registry-secret
       key: password
 {{- end }}
-{{- if (.Values.builderPodNodeSelector) }}
-- name: BUILDER_POD_NODE_SELECTOR
-  value: {{.Values.builderPodNodeSelector}}
-{{- end }}
+
 {{- end }}

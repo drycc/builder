@@ -20,11 +20,6 @@ type testJSONStruct struct {
 	Foo string `json:"foo,omitempty"`
 }
 
-type podSelectorBuildCase struct {
-	Config string
-	Output map[string]string
-}
-
 func TestBuild(t *testing.T) {
 	config := &Config{}
 	env := sys.NewFakeEnv()
@@ -47,15 +42,6 @@ func TestBuild(t *testing.T) {
 	storageDriver, err := factory.Create(context.Background(), "inmemory", nil)
 	if err != nil {
 		t.Fatal(err)
-	}
-
-	if err := build(config, storageDriver, nil, env, sha); err == nil {
-		t.Error("expected running build() without setting config.ImagebuilderImagePullPolicy to fail")
-	}
-
-	config.ImagebuilderImagePullPolicy = "Always"
-	if err := build(config, storageDriver, nil, env, sha); err == nil {
-		t.Error("expected running build() without setting config.ImagebuilderImagePullPolicy to fail")
 	}
 
 	err = build(config, storageDriver, nil, env, "abc123")
@@ -187,24 +173,4 @@ func TestRunCmd(t *testing.T) {
 	if output != expected {
 		t.Errorf("expected '%s', got '%s'", expected, output)
 	}
-}
-
-func TestBuildBuilderPodNodeSelector(t *testing.T) {
-	emptyNodeSelector := make(map[string]string)
-
-	cazes := []podSelectorBuildCase{
-		{"", emptyNodeSelector},
-		{"pool:worker", map[string]string{"pool": "worker"}},
-		{"pool:worker,network:fast", map[string]string{"pool": "worker", "network": "fast"}},
-		{"pool:worker ,network:fast, disk:ssd", map[string]string{"pool": "worker", "network": "fast", "disk": "ssd"}},
-	}
-
-	for _, caze := range cazes {
-		output, err := buildBuilderPodNodeSelector(caze.Config)
-		assert.Nil(t, err, "error")
-		assert.Equal(t, output, caze.Output, "pod selector")
-	}
-
-	_, err := buildBuilderPodNodeSelector("invalidformat")
-	assert.NotEqual(t, err, nil, "invalid format")
 }

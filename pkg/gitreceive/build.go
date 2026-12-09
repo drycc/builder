@@ -136,17 +136,6 @@ func build(
 		return fmt.Errorf("uploading %s to %s (%v)", absAppTgz, tarKey, err)
 	}
 
-	builderPodNodeSelector, err := buildBuilderPodNodeSelector(conf.BuilderPodNodeSelector)
-	if err != nil {
-		return fmt.Errorf("error build builder pod node selector %s", err)
-	}
-	builderName := "drycc-imagebuilder"
-	imagePullPolicy, err := k8s.PullPolicyFromString(conf.ImagebuilderImagePullPolicy)
-	if err != nil {
-		return err
-	}
-	securityContext := k8s.SecurityContextFromPrivileged(true)
-
 	imageName := fmt.Sprintf("%s:git-%s", appName, gitSha.Short())
 	buildJobName := imagebuilderJobName(appName, gitSha.Short())
 
@@ -156,21 +145,25 @@ func build(
 	}
 	builderImageEnv["DRYCC_STACK"] = stack["name"]
 
-	job := createBuilderJob(
-		conf.Debug,
-		buildJobName,
-		conf.PodNamespace,
-		appConf.Values,
-		tarKey,
-		gitSha.Short(),
-		imageName,
-		builderName,
-		stack["image"],
-		builderImageEnv,
-		imagePullPolicy,
-		securityContext,
-		builderPodNodeSelector,
-	)
+	jobTemplate, err := loadImagebuilderJobTemplate("/etc/builder/job.yaml")
+	if err != nil {
+		return err
+	}
+	job, err := newImagebuilderJob(jobTemplate, imagebuilderJobInput{
+		Name:         buildJobName,
+		Namespace:    conf.PodNamespace,
+		Image:        stack["image"],
+		TarKey:       tarKey,
+		GitShortHash: gitSha.Short(),
+		OutputImage:  imageName,
+		BuilderEnv:   builderImageEnv,
+		AppValues:    appConf.Values,
+		Debug:        conf.Debug,
+	})
+	if err != nil {
+		return err
+	}
+	jobWaitDuration := imagebuilderJobWaitDuration(conf, *job.Spec.ActiveDeadlineSeconds)
 
 	log.Info("Starting build... but first, coffee!")
 	log.Debug("Use image %s: %s", stack["name"], stack["image"])
@@ -197,7 +190,7 @@ func build(
 		return fmt.Errorf("pod watcher cache failed to sync for job %s", newJob.Name)
 	}
 
-	if err := waitForPod(pw, newJob.Name, conf.SessionIdleInterval(), conf.BuilderPodTickDuration(), conf.BuilderPodWaitDuration()); err != nil {
+	if err := waitForPod(pw, newJob.Name, conf.SessionIdleInterval(), conf.BuilderPodTickDuration(), jobWaitDuration); err != nil {
 		return fmt.Errorf("watching events for builder pod startup (%s)", err)
 	}
 
@@ -228,11 +221,11 @@ func build(
 		newJob.Namespace,
 		newJob.Name,
 		conf.BuilderPodTickDuration(),
-		conf.BuilderPodWaitDuration(),
+		jobWaitDuration,
 	)
 	// check the state and exit code of the build pod.
 	// if the code is not 0 return error
-	if err := waitForPodEnd(pw, newJob.Name, conf.BuilderPodTickDuration(), conf.BuilderPodWaitDuration()); err != nil {
+	if err := waitForPodEnd(pw, newJob.Name, conf.BuilderPodTickDuration(), jobWaitDuration); err != nil {
 		return fmt.Errorf("error getting builder pod status (%s)", err)
 	}
 	log.Debug("Done")
@@ -278,20 +271,6 @@ func build(
 	log.Info("To learn more, use 'drycc help' or visit https://www.drycc.cc/\n")
 
 	return nil
-}
-
-func buildBuilderPodNodeSelector(config string) (map[string]string, error) {
-	selector := make(map[string]string)
-	if config != "" {
-		for _, line := range strings.Split(config, ",") {
-			param := strings.Split(line, ":")
-			if len(param) != 2 {
-				return nil, fmt.Errorf("invalid BuilderPodNodeSelector value format: %s", config)
-			}
-			selector[strings.TrimSpace(param[0])] = strings.TrimSpace(param[1])
-		}
-	}
-	return selector, nil
 }
 
 func prettyPrintJSON(data any) (string, error) {
