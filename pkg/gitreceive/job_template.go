@@ -12,9 +12,11 @@ import (
 )
 
 const (
-	tarPath       = "TAR_PATH"
-	debugKey      = "DRYCC_DEBUG"
-	sourceVersion = "SOURCE_VERSION"
+	tarPath                = "TAR_PATH"
+	debugKey               = "DRYCC_DEBUG"
+	sourceVersion          = "SOURCE_VERSION"
+	imagebuilderConfig     = "imagebuilder-config"
+	imagebuilderConfigPath = "/etc/imagebuilder"
 )
 
 type imagebuilderJobInput struct {
@@ -27,6 +29,34 @@ type imagebuilderJobInput struct {
 	BuilderEnv   map[string]string
 	AppValues    []api.ConfigValue
 	Debug        bool
+}
+
+func hasImagebuilderConfigVolume(pod corev1.PodSpec) bool {
+	for _, volume := range pod.Volumes {
+		if volume.Name == imagebuilderConfig && volume.ConfigMap != nil && volume.ConfigMap.Name == imagebuilderConfig {
+			return true
+		}
+	}
+	return false
+}
+
+func hasImagebuilderConfigMount(container corev1.Container) bool {
+	for _, mount := range container.VolumeMounts {
+		if mount.Name == imagebuilderConfig && mount.MountPath == imagebuilderConfigPath && mount.ReadOnly {
+			return true
+		}
+	}
+	return false
+}
+
+func setJobEnv(container *corev1.Container, indexes map[string]int, env corev1.EnvVar) {
+	if index, exists := indexes[env.Name]; exists {
+		container.Env[index].Value = env.Value
+		container.Env[index].ValueFrom = env.ValueFrom
+		return
+	}
+	indexes[env.Name] = len(container.Env)
+	container.Env = append(container.Env, env)
 }
 
 func validateImagebuilderJobTemplate(job *batchv1.Job) error {
@@ -44,6 +74,16 @@ func validateImagebuilderJobTemplate(job *batchv1.Job) error {
 	}
 	if job.Spec.Template.Spec.Containers[0].Image != "" {
 		return fmt.Errorf("job template must not set the builder image")
+	}
+	restartPolicy := job.Spec.Template.Spec.RestartPolicy
+	if restartPolicy != corev1.RestartPolicyNever && restartPolicy != corev1.RestartPolicyOnFailure {
+		return fmt.Errorf("job template restartPolicy must be Never or OnFailure")
+	}
+	if !hasImagebuilderConfigVolume(job.Spec.Template.Spec) {
+		return fmt.Errorf("job template is missing the %s ConfigMap volume", imagebuilderConfig)
+	}
+	if !hasImagebuilderConfigMount(job.Spec.Template.Spec.Containers[0]) {
+		return fmt.Errorf("job template requires a read-only %s mount at %s", imagebuilderConfig, imagebuilderConfigPath)
 	}
 	return nil
 }
@@ -88,24 +128,35 @@ func newImagebuilderJob(template *batchv1.Job, input imagebuilderJobInput) (*bat
 	container := &job.Spec.Template.Spec.Containers[0]
 	container.Name = "drycc-imagebuilder"
 	container.Image = input.Image
-	container.Env = append(container.Env,
-		corev1.EnvVar{Name: tarPath, Value: input.TarKey},
-		corev1.EnvVar{Name: sourceVersion, Value: input.GitShortHash},
-		corev1.EnvVar{Name: "IMAGE_NAME", Value: input.OutputImage},
-	)
-	for key, value := range input.BuilderEnv {
-		container.Env = append(container.Env, corev1.EnvVar{Name: key, Value: value})
+	// Last write wins, matching the previous ordering: template, global app
+	// values, debug, core variables, then builder-provided environment. Each
+	// name is emitted once, including collisions such as DRYCC_STACK.
+	templateEnv := container.Env
+	container.Env = nil
+	envIndexes := map[string]int{}
+	for _, env := range templateEnv {
+		setJobEnv(container, envIndexes, env)
 	}
 	for _, value := range input.AppValues {
 		if value.Group == "global" {
-			container.Env = append(container.Env, corev1.EnvVar{
+			setJobEnv(container, envIndexes, corev1.EnvVar{
 				Name:  value.Name,
 				Value: fmt.Sprintf("%v", value.Value),
 			})
 		}
 	}
 	if input.Debug {
-		container.Env = append(container.Env, corev1.EnvVar{Name: debugKey, Value: "1"})
+		setJobEnv(container, envIndexes, corev1.EnvVar{Name: debugKey, Value: "1"})
+	}
+	for _, env := range []corev1.EnvVar{
+		{Name: tarPath, Value: input.TarKey},
+		{Name: sourceVersion, Value: input.GitShortHash},
+		{Name: "IMAGE_NAME", Value: input.OutputImage},
+	} {
+		setJobEnv(container, envIndexes, env)
+	}
+	for key, value := range input.BuilderEnv {
+		setJobEnv(container, envIndexes, corev1.EnvVar{Name: key, Value: value})
 	}
 	return job, nil
 }

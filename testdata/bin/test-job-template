@@ -33,18 +33,28 @@ cat > "${TMP_DIR}/override.yaml" <<'EOF'
 apiVersion: batch/v1
 kind: Job
 spec:
-  activeDeadlineSeconds: 42
+  activeDeadlineSeconds: {{ .Values.config.testDeadline }}
   template:
     spec:
+      restartPolicy: Never
       containers:
         - name: drycc-imagebuilder
           resources:
             limits:
               memory: 1Gi
+          volumeMounts:
+            - name: imagebuilder-config
+              mountPath: /etc/imagebuilder
+              readOnly: true
+      volumes:
+        - name: imagebuilder-config
+          configMap:
+            name: imagebuilder-config
 EOF
 
 helm template "${TMP_DIR}/chart" \
   --set global.ttlSecondsAfterFinished=21600 \
+  --set config.testDeadline=42 \
   --set-file config.jobTemplate="${TMP_DIR}/override.yaml" > "${TMP_DIR}/custom.yaml"
 assert_contains "${TMP_DIR}/custom.yaml" "activeDeadlineSeconds: 42"
 assert_contains "${TMP_DIR}/custom.yaml" 'memory: 1Gi'

@@ -3,6 +3,7 @@ package gitreceive
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -55,18 +56,26 @@ func TestLoadImagebuilderJobTemplate(t *testing.T) {
 	assert.Equal(t, int32(100), *job.Spec.TTLSecondsAfterFinished)
 	assert.Equal(t, resource.MustParse("1Gi"), job.Spec.Template.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory])
 	assert.Len(t, job.Spec.Template.Spec.Volumes, 1)
+
+	_, err = loadImagebuilderJobTemplate(writeJobTemplate(t,
+		strings.Replace(validJobTemplate, "restartPolicy: Never", "restartPolicy: OnFailure", 1)))
+	assert.NoError(t, err, "OnFailure is valid for a Job")
 }
 
 func TestLoadImagebuilderJobTemplateRejectsInvalidInput(t *testing.T) {
 	cases := map[string]string{
-		"invalid yaml":        "spec:\n  containers: [",
-		"wrong kind":          "apiVersion: batch/v1\nkind: CronJob\nspec: {}\n",
-		"zero containers":     "apiVersion: batch/v1\nkind: Job\nspec:\n  activeDeadlineSeconds: 42\n  template:\n    spec:\n      containers: []\n",
-		"multiple containers": "apiVersion: batch/v1\nkind: Job\nspec:\n  activeDeadlineSeconds: 42\n  template:\n    spec:\n      containers:\n        - name: one\n        - name: two\n",
-		"missing deadline":    "apiVersion: batch/v1\nkind: Job\nspec:\n  template:\n    spec:\n      containers:\n        - name: one\n",
-		"zero deadline":       "apiVersion: batch/v1\nkind: Job\nspec:\n  activeDeadlineSeconds: 0\n  template:\n    spec:\n      containers:\n        - name: one\n",
-		"negative deadline":   "apiVersion: batch/v1\nkind: Job\nspec:\n  activeDeadlineSeconds: -1\n  template:\n    spec:\n      containers:\n        - name: one\n",
-		"template image":      "apiVersion: batch/v1\nkind: Job\nspec:\n  activeDeadlineSeconds: 42\n  template:\n    spec:\n      containers:\n        - name: one\n          image: should-not-be-set\n",
+		"invalid yaml":           "spec:\n  containers: [",
+		"wrong kind":             "apiVersion: batch/v1\nkind: CronJob\nspec: {}\n",
+		"zero containers":        "apiVersion: batch/v1\nkind: Job\nspec:\n  activeDeadlineSeconds: 42\n  template:\n    spec:\n      containers: []\n",
+		"multiple containers":    "apiVersion: batch/v1\nkind: Job\nspec:\n  activeDeadlineSeconds: 42\n  template:\n    spec:\n      containers:\n        - name: one\n        - name: two\n",
+		"missing deadline":       "apiVersion: batch/v1\nkind: Job\nspec:\n  template:\n    spec:\n      containers:\n        - name: one\n",
+		"zero deadline":          "apiVersion: batch/v1\nkind: Job\nspec:\n  activeDeadlineSeconds: 0\n  template:\n    spec:\n      containers:\n        - name: one\n",
+		"negative deadline":      "apiVersion: batch/v1\nkind: Job\nspec:\n  activeDeadlineSeconds: -1\n  template:\n    spec:\n      containers:\n        - name: one\n",
+		"template image":         "apiVersion: batch/v1\nkind: Job\nspec:\n  activeDeadlineSeconds: 42\n  template:\n    spec:\n      containers:\n        - name: one\n          image: should-not-be-set\n",
+		"missing restart policy": strings.Replace(validJobTemplate, "      restartPolicy: Never\n", "", 1),
+		"invalid restart policy": strings.Replace(validJobTemplate, "restartPolicy: Never", "restartPolicy: Always", 1),
+		"missing runtime volume": strings.Replace(validJobTemplate, "      volumes:\n        - name: imagebuilder-config\n          configMap:\n            name: imagebuilder-config\n", "", 1),
+		"missing runtime mount":  strings.Replace(validJobTemplate, "          volumeMounts:\n            - name: imagebuilder-config\n              mountPath: /etc/imagebuilder\n              readOnly: true\n", "", 1),
 	}
 	for name, contents := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -85,13 +94,31 @@ func templateForConstruction() *batchv1.Job {
 			ActiveDeadlineSeconds: &deadline,
 			Template: corev1.PodTemplateSpec{
 				Spec: corev1.PodSpec{
-					NodeSelector: map[string]string{"pool": "worker"},
+					RestartPolicy: corev1.RestartPolicyNever,
+					NodeSelector:  map[string]string{"pool": "worker"},
 					Containers: []corev1.Container{{
 						Name:            "drycc-imagebuilder",
 						ImagePullPolicy: corev1.PullIfNotPresent,
 						SecurityContext: &corev1.SecurityContext{Privileged: &privileged},
 						Resources: corev1.ResourceRequirements{
 							Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
+						},
+						Env: []corev1.EnvVar{
+							{Name: "TAR_PATH", Value: "template-value"},
+							{Name: "STATIC_KEY", Value: "static-value"},
+						},
+						VolumeMounts: []corev1.VolumeMount{{
+							Name:      "imagebuilder-config",
+							MountPath: "/etc/imagebuilder",
+							ReadOnly:  true,
+						}},
+					}},
+					Volumes: []corev1.Volume{{
+						Name: "imagebuilder-config",
+						VolumeSource: corev1.VolumeSource{
+							ConfigMap: &corev1.ConfigMapVolumeSource{
+								LocalObjectReference: corev1.LocalObjectReference{Name: "imagebuilder-config"},
+							},
 						},
 					}},
 				},
@@ -115,6 +142,8 @@ func TestNewImagebuilderJobUsesTemplateAndDynamicInput(t *testing.T) {
 		},
 		AppValues: []api.ConfigValue{
 			{Group: "global", ConfigVar: api.ConfigVar{Name: "GLOBAL_KEY", Value: "global-value"}},
+			{Group: "global", ConfigVar: api.ConfigVar{Name: "TAR_PATH", Value: "global-tar"}},
+			{Group: "global", ConfigVar: api.ConfigVar{Name: "DRYCC_STACK", Value: "global-stack"}},
 			{Group: "web", ConfigVar: api.ConfigVar{Name: "WEB_ONLY", Value: "not-included"}},
 		},
 		Debug: true,
@@ -140,6 +169,7 @@ func TestNewImagebuilderJobUsesTemplateAndDynamicInput(t *testing.T) {
 		"DRYCC_STACK":             "buildpack",
 		"DRYCC_REGISTRY_LOCATION": "on-cluster",
 		"GLOBAL_KEY":              "global-value",
+		"STATIC_KEY":              "static-value",
 		"DRYCC_DEBUG":             "1",
 	} {
 		value, err := envValueFromKey(job, key)
@@ -149,10 +179,26 @@ func TestNewImagebuilderJobUsesTemplateAndDynamicInput(t *testing.T) {
 	_, err = envValueFromKey(job, "WEB_ONLY")
 	assert.Error(t, err)
 
+	for _, name := range []string{"TAR_PATH", "SOURCE_VERSION", "IMAGE_NAME", "DRYCC_STACK", "DRYCC_DEBUG"} {
+		count := 0
+		for _, env := range job.Spec.Template.Spec.Containers[0].Env {
+			if env.Name == name {
+				count++
+			}
+		}
+		assert.Equal(t, 1, count, "%s must appear exactly once", name)
+	}
+
 	container.Resources.Limits[corev1.ResourceMemory] = resource.MustParse("2Gi")
 	job.Labels["app"] = "changed"
+	job.Spec.Template.Labels["app"] = "changed"
+	job.Spec.Template.Spec.Containers[0].Env[0].Value = "changed"
+	job.Spec.Template.Spec.Volumes[0].Name = "changed"
 	assert.Equal(t, resource.MustParse("1Gi"), template.Spec.Template.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory])
 	assert.Equal(t, corev1.PullIfNotPresent, template.Spec.Template.Spec.Containers[0].ImagePullPolicy)
+	assert.Nil(t, template.Spec.Template.Labels)
+	assert.Equal(t, "template-value", template.Spec.Template.Spec.Containers[0].Env[0].Value)
+	assert.Equal(t, "imagebuilder-config", template.Spec.Template.Spec.Volumes[0].Name)
 }
 
 func TestNewImagebuilderJobRejectsInvalidTemplate(t *testing.T) {
