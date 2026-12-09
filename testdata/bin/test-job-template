@@ -16,8 +16,8 @@ assert_contains() {
 mkdir -p "${TMP_DIR}/chart"
 cp -a "${REPO_ROOT}/charts/builder/." "${TMP_DIR}/chart/"
 helm dependency build "${TMP_DIR}/chart" > "${TMP_DIR}/dependency.log"
-helm lint "${TMP_DIR}/chart" --set global.ttlSecondsAfterFinished=21600 > "${TMP_DIR}/lint.log"
-helm template "${TMP_DIR}/chart" --set global.ttlSecondsAfterFinished=21600 > "${TMP_DIR}/default.yaml"
+helm lint "${TMP_DIR}/chart" --set global.certManagerEnabled=false > "${TMP_DIR}/lint.log"
+helm template "${TMP_DIR}/chart" --set global.certManagerEnabled=false > "${TMP_DIR}/default.yaml"
 
 assert_contains "${TMP_DIR}/default.yaml" "name: builder-config"
 assert_contains "${TMP_DIR}/default.yaml" "job.yaml: |"
@@ -53,7 +53,7 @@ spec:
 EOF
 
 helm template "${TMP_DIR}/chart" \
-  --set global.ttlSecondsAfterFinished=21600 \
+  --set global.certManagerEnabled=false \
   --set config.testDeadline=42 \
   --set-file config.jobTemplate="${TMP_DIR}/override.yaml" > "${TMP_DIR}/custom.yaml"
 assert_contains "${TMP_DIR}/custom.yaml" "activeDeadlineSeconds: 42"
