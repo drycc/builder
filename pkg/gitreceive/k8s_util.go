@@ -27,10 +27,9 @@ func imagebuilderJobName(appName, shortSha string) string {
 
 // waitForPod waits for a pod in state running, succeeded or failed
 func waitForPod(pw *k8s.PodWatcher, jobName string, ticker, interval, timeout time.Duration) error {
+	var lastPod *corev1.Pod
 	condition := func(pod *corev1.Pod) (bool, error) {
-		if pod.Status.Phase == corev1.PodRunning {
-			return true, nil
-		}
+		lastPod = pod
 		if pod.Status.Phase == corev1.PodSucceeded {
 			return true, nil
 		}
@@ -40,6 +39,16 @@ func waitForPod(pw *k8s.PodWatcher, jobName string, ticker, interval, timeout ti
 			}
 			return true, fmt.Errorf("giving up; pod went into failed status: \n[%s]:%s", pod.Status.Reason, pod.Status.Message)
 		}
+		if err := checkImagebuilderPodStartupStatus(pod, false); err != nil {
+			return true, err
+		}
+		if pod.Status.Phase == corev1.PodRunning {
+			gatewayStatus := imagebuilderInitContainerStatus(pod, gatewayContainerName)
+			if imagebuilderStartupProbePending(gatewayStatus) {
+				return false, nil
+			}
+			return true, nil
+		}
 		return false, nil
 	}
 
@@ -47,6 +56,11 @@ func waitForPod(pw *k8s.PodWatcher, jobName string, ticker, interval, timeout ti
 	err := waitForPodCondition(pw, jobName, condition, interval, timeout)
 	quit <- true
 	<-quit
+	if err != nil && lastPod != nil {
+		if startupErr := checkImagebuilderPodStartupStatus(lastPod, true); startupErr != nil {
+			return startupErr
+		}
+	}
 	return err
 }
 

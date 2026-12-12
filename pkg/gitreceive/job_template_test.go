@@ -545,6 +545,71 @@ func TestNewImagebuilderJobValidatesGatewayHostAndSecretRefs(t *testing.T) {
 		assert.Contains(t, err.Error(), "DRYCC_STORAGE_SECRETKEY")
 		assert.Contains(t, err.Error(), "secretKeyRef")
 	})
+
+	credentials := []struct {
+		name    string
+		gateway bool
+	}{
+		{name: "DRYCC_STORAGE_ACCESSKEY"},
+		{name: "DRYCC_STORAGE_SECRETKEY"},
+		{name: "DRYCC_REGISTRY_USERNAME", gateway: true},
+		{name: "DRYCC_REGISTRY_PASSWORD", gateway: true},
+	}
+	valueSources := []struct {
+		name      string
+		value     string
+		valueFrom *corev1.EnvVarSource
+	}{
+		{name: "literal", value: "template-secret"},
+		{name: "configMapKeyRef", valueFrom: &corev1.EnvVarSource{
+			ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: "builder-config"},
+				Key:                  "credential",
+			},
+		}},
+	}
+	for _, credential := range credentials {
+		for _, valueSource := range valueSources {
+			t.Run(credential.name+" "+valueSource.name+" without builder input", func(t *testing.T) {
+				template := templateForConstruction(t)
+				source, gateway, _ := jobRoles(t, template)
+				container := source
+				if credential.gateway {
+					container = gateway
+				}
+				for index, env := range container.Env {
+					if env.Name == credential.name {
+						container.Env[index].Value = valueSource.value
+						container.Env[index].ValueFrom = valueSource.valueFrom
+					}
+				}
+				input := constructionInput()
+				delete(input.BuilderEnv, credential.name)
+
+				_, err := newImagebuilderJob(template, input)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), credential.name)
+				assert.Contains(t, err.Error(), "secretKeyRef")
+			})
+		}
+	}
+
+	t.Run("valid secret refs do not require builder input", func(t *testing.T) {
+		input := constructionInput()
+		for _, name := range []string{
+			"DRYCC_STORAGE_ACCESSKEY", "DRYCC_STORAGE_SECRETKEY",
+			"DRYCC_REGISTRY_USERNAME", "DRYCC_REGISTRY_PASSWORD",
+		} {
+			delete(input.BuilderEnv, name)
+		}
+		job, err := newImagebuilderJob(templateForConstruction(t), input)
+		require.NoError(t, err)
+		source, gateway, _ := jobRoles(t, job)
+		assertSecretRef(t, source, "DRYCC_STORAGE_ACCESSKEY", "storage-creds", "accesskey")
+		assertSecretRef(t, source, "DRYCC_STORAGE_SECRETKEY", "storage-creds", "secretkey")
+		assertSecretRef(t, gateway, "DRYCC_REGISTRY_USERNAME", "registry-secret", "username")
+		assertSecretRef(t, gateway, "DRYCC_REGISTRY_PASSWORD", "registry-secret", "password")
+	})
 }
 
 func TestImagebuilderJobWaitDuration(t *testing.T) {

@@ -191,6 +191,13 @@ func validateRoleEnvIsolation(source, gateway, build corev1.Container) error {
 			return fmt.Errorf("build container must not receive %s", env.Name)
 		}
 	}
+	for _, container := range []corev1.Container{source, gateway, build} {
+		for _, env := range container.Env {
+			if isLongLivedCredential(env.Name) && (env.ValueFrom == nil || env.ValueFrom.SecretKeyRef == nil) {
+				return fmt.Errorf("job template must provide %s with a secretKeyRef", env.Name)
+			}
+		}
+	}
 	return nil
 }
 

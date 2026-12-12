@@ -151,6 +151,88 @@ func TestWaitForPodReportsRoleStartupFailure(t *testing.T) {
 	}
 }
 
+func TestWaitForPodDiagnosesNativeSidecarStartup(t *testing.T) {
+	started := false
+	cases := map[string]struct {
+		phase         corev1.PodPhase
+		gateway       corev1.ContainerStatus
+		errorContains []string
+	}{
+		"waiting CrashLoopBackOff with last termination": {
+			phase: corev1.PodPending,
+			gateway: corev1.ContainerStatus{
+				Name: gatewayContainerName,
+				State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{
+					Reason:  "CrashLoopBackOff",
+					Message: "back-off restarting failed container",
+				}},
+				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 31,
+					Reason:   "Error",
+				}},
+			},
+			errorContains: []string{"drycc-imagebuilder-registry exited with code 31", "CrashLoopBackOff"},
+		},
+		"running with failed startup probe": {
+			phase: corev1.PodRunning,
+			gateway: corev1.ContainerStatus{
+				Name:    gatewayContainerName,
+				State:   corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				Started: &started,
+			},
+			errorContains: []string{"drycc-imagebuilder-registry startup probe has not succeeded"},
+		},
+	}
+
+	for name, test := range cases {
+		t.Run(name, func(t *testing.T) {
+			pod := &corev1.Pod{Status: corev1.PodStatus{
+				Phase: test.phase,
+				InitContainerStatuses: []corev1.ContainerStatus{
+					terminatedContainerStatus(sourceContainerName, 0),
+					test.gateway,
+				},
+			}}
+			pod.Labels = map[string]string{"job-name": "job", "heritage": "drycc"}
+			store := cache.NewStore(cache.DeletionHandlingMetaNamespaceKeyFunc)
+			require.NoError(t, store.Add(pod))
+			watcher := &k8s.PodWatcher{Store: k8s.StoreToPodLister{Store: store}}
+
+			err := waitForPod(watcher, "job", time.Hour, time.Millisecond, 20*time.Millisecond)
+			require.Error(t, err)
+			for _, expected := range test.errorContains {
+				assert.Contains(t, err.Error(), expected)
+			}
+		})
+	}
+}
+
+func TestWaitForPodAllowsStartedNativeSidecar(t *testing.T) {
+	started := true
+	pod := &corev1.Pod{Status: corev1.PodStatus{
+		Phase: corev1.PodRunning,
+		InitContainerStatuses: []corev1.ContainerStatus{
+			terminatedContainerStatus(sourceContainerName, 0),
+			{
+				Name:         gatewayContainerName,
+				State:        corev1.ContainerState{Running: &corev1.ContainerStateRunning{}},
+				Started:      &started,
+				RestartCount: 1,
+				LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{
+					ExitCode: 19,
+					Reason:   "Error",
+				}},
+			},
+		},
+	}}
+	pod.Labels = map[string]string{"job-name": "job", "heritage": "drycc"}
+	store := cache.NewStore(cache.DeletionHandlingMetaNamespaceKeyFunc)
+	require.NoError(t, store.Add(pod))
+	watcher := &k8s.PodWatcher{Store: k8s.StoreToPodLister{Store: store}}
+
+	assert.NoError(t, waitForPod(watcher, "job", time.Hour, time.Millisecond, 20*time.Millisecond))
+}
+
 func TestCreateAppEnvConfigSecretErr(t *testing.T) {
 	expectedErr := errors.New("get secret error")
 	secretsClient := &k8s.FakeSecret{

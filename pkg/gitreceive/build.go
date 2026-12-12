@@ -274,18 +274,67 @@ func imagebuilderPodLogOptions() corev1.PodLogOptions {
 	return corev1.PodLogOptions{Container: buildContainerName, Follow: true}
 }
 
+func imagebuilderInitContainerStatus(pod *corev1.Pod, name string) *corev1.ContainerStatus {
+	if pod == nil {
+		return nil
+	}
+	for index := range pod.Status.InitContainerStatuses {
+		status := &pod.Status.InitContainerStatuses[index]
+		if status.Name == name {
+			return status
+		}
+	}
+	return nil
+}
+
+func imagebuilderContainerStartupError(status *corev1.ContainerStatus) error {
+	if status == nil {
+		return nil
+	}
+	if terminated := status.State.Terminated; terminated != nil && terminated.ExitCode != 0 {
+		return fmt.Errorf("%s exited with code %d, stopping build", status.Name, terminated.ExitCode)
+	}
+	waiting := status.State.Waiting
+	if waiting == nil {
+		return nil
+	}
+	if terminated := status.LastTerminationState.Terminated; terminated != nil && terminated.ExitCode != 0 {
+		return fmt.Errorf("%s exited with code %d, stopping build; current state is %s: %s",
+			status.Name, terminated.ExitCode, waiting.Reason, waiting.Message)
+	}
+	if waiting.Reason == "CrashLoopBackOff" {
+		return fmt.Errorf("%s is waiting after a container crash, stopping build; current state is %s: %s",
+			status.Name, waiting.Reason, waiting.Message)
+	}
+	return nil
+}
+
+func imagebuilderStartupProbePending(status *corev1.ContainerStatus) bool {
+	return status != nil && status.State.Running != nil && (status.Started == nil || !*status.Started)
+}
+
+func checkImagebuilderPodStartupStatus(pod *corev1.Pod, includeProbe bool) error {
+	for _, name := range []string{sourceContainerName, gatewayContainerName} {
+		status := imagebuilderInitContainerStatus(pod, name)
+		if err := imagebuilderContainerStartupError(status); err != nil {
+			return err
+		}
+		if includeProbe && name == gatewayContainerName && imagebuilderStartupProbePending(status) {
+			return fmt.Errorf("%s startup probe has not succeeded", gatewayContainerName)
+		}
+	}
+	return nil
+}
+
 func checkImagebuilderPodStatus(pod *corev1.Pod) error {
 	if pod == nil {
 		return fmt.Errorf("build pod status is empty")
 	}
-	var sourceStatus, gatewayStatus, buildStatus *corev1.ContainerStatus
+	var sourceStatus, buildStatus *corev1.ContainerStatus
 	for index := range pod.Status.InitContainerStatuses {
 		status := &pod.Status.InitContainerStatuses[index]
-		switch status.Name {
-		case sourceContainerName:
+		if status.Name == sourceContainerName {
 			sourceStatus = status
-		case gatewayContainerName:
-			gatewayStatus = status
 		}
 	}
 	for index := range pod.Status.ContainerStatuses {
@@ -303,8 +352,10 @@ func checkImagebuilderPodStatus(pod *corev1.Pod) error {
 	}
 	buildSucceeded := pod.Status.Phase == corev1.PodSucceeded && buildStatus != nil &&
 		buildStatus.State.Terminated != nil && buildStatus.State.Terminated.ExitCode == 0
-	if !buildSucceeded && gatewayStatus != nil && gatewayStatus.State.Terminated != nil && gatewayStatus.State.Terminated.ExitCode != 0 {
-		return fmt.Errorf("%s exited with code %d, stopping build", gatewayContainerName, gatewayStatus.State.Terminated.ExitCode)
+	if !buildSucceeded {
+		if err := checkImagebuilderPodStartupStatus(pod, true); err != nil {
+			return err
+		}
 	}
 	if len(pod.Status.InitContainerStatuses) == 0 && len(pod.Status.ContainerStatuses) == 0 && pod.Status.Phase == corev1.PodFailed {
 		return fmt.Errorf("build pod failed: %s: %s", pod.Status.Reason, pod.Status.Message)
