@@ -51,7 +51,11 @@ podAntiAffinityPreset:
     app: "drycc-builder"
 
 config:
-  # Complete imagebuilder Job YAML. Empty uses files/job.yaml.
+  # Complete three-role imagebuilder Job YAML. Empty uses files/job.yaml.
+  # Migration: legacy single-container overrides are rejected. Overrides must
+  # define the source init, native registry sidecar, and main build role with
+  # the same isolated workspace, public config, and Secret references as the
+  # default template.
   jobTemplate: ""
 
 # The following parameters will no longer use the built-in storage component.

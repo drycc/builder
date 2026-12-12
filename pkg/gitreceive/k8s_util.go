@@ -35,6 +35,9 @@ func waitForPod(pw *k8s.PodWatcher, jobName string, ticker, interval, timeout ti
 			return true, nil
 		}
 		if pod.Status.Phase == corev1.PodFailed {
+			if err := checkImagebuilderPodStatus(pod); err != nil {
+				return true, err
+			}
 			return true, fmt.Errorf("giving up; pod went into failed status: \n[%s]:%s", pod.Status.Reason, pod.Status.Message)
 		}
 		return false, nil

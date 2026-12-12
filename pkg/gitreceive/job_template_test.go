@@ -1,6 +1,7 @@
 package gitreceive
 
 import (
+	"encoding/base64"
 	"os"
 	"path/filepath"
 	"strings"
@@ -13,7 +14,6 @@ import (
 	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 const validJobTemplate = `apiVersion: batch/v1
@@ -24,21 +24,110 @@ spec:
   template:
     spec:
       restartPolicy: Never
+      nodeSelector:
+        pool: worker
+      initContainers:
+        - name: drycc-imagebuilder-source
+          command: ["init-stack"]
+          args: ["/bin/sh", "-c", "exec /imagebuilder/prebuild /imagebuilder/fetch-source"]
+          env:
+            - name: DRYCC_STORAGE_BUCKET
+              valueFrom:
+                secretKeyRef:
+                  name: builder-secret
+                  key: storage-bucket
+            - name: DRYCC_STORAGE_ENDPOINT
+              valueFrom:
+                secretKeyRef:
+                  name: builder-secret
+                  key: storage-endpoint
+            - name: DRYCC_STORAGE_ACCESSKEY
+              valueFrom:
+                secretKeyRef:
+                  name: storage-creds
+                  key: accesskey
+            - name: DRYCC_STORAGE_SECRETKEY
+              valueFrom:
+                secretKeyRef:
+                  name: storage-creds
+                  key: secretkey
+            - name: DRYCC_STORAGE_PATH_STYLE
+              value: "true"
+          volumeMounts:
+            - name: imagebuilder-source
+              mountPath: /workspace
+        - name: drycc-imagebuilder-registry
+          command: ["init-stack"]
+          args: ["/bin/sh", "-c", "exec /imagebuilder/prebuild /imagebuilder/registry"]
+          restartPolicy: Always
+          env:
+            - name: GATEWAY_HOST
+              value: 127.0.0.1:5555
+            - name: DRYCC_REGISTRY_HOST
+              valueFrom:
+                secretKeyRef:
+                  name: builder-secret
+                  key: registry-host
+            - name: DRYCC_REGISTRY_USERNAME
+              valueFrom:
+                secretKeyRef:
+                  name: registry-secret
+                  key: username
+            - name: DRYCC_REGISTRY_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: registry-secret
+                  key: password
+          startupProbe:
+            exec:
+              command: ["/bin/true"]
+          readinessProbe:
+            exec:
+              command: ["/bin/true"]
+          volumeMounts:
+            - name: drycc-registry-tls
+              mountPath: /etc/imagebuilder/tls
+              readOnly: true
       containers:
         - name: drycc-imagebuilder
+          command: ["init-stack"]
+          args: ["/bin/sh", "-c", "exec /imagebuilder/prebuild /imagebuilder/build"]
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            privileged: true
           resources:
             limits:
               memory: 1Gi
-          securityContext:
-            privileged: true
+          env:
+            - name: GATEWAY_HOST
+              value: 127.0.0.1:5555
+            - name: STATIC_KEY
+              value: static-value
           volumeMounts:
             - name: imagebuilder-config
               mountPath: /etc/imagebuilder
               readOnly: true
+            - name: imagebuilder-source
+              mountPath: /workspace
       volumes:
         - name: imagebuilder-config
           configMap:
             name: imagebuilder-config
+            items:
+              - key: buildpacks
+                path: buildpacks
+              - key: lifecycle
+                path: lifecycle
+              - key: registries.conf
+                path: registries.conf
+        - name: imagebuilder-source
+          emptyDir: {}
+        - name: drycc-registry-tls
+          secret:
+            secretName: drycc-registry-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
 `
 
 func writeJobTemplate(t *testing.T, contents string) string {
@@ -48,36 +137,116 @@ func writeJobTemplate(t *testing.T, contents string) string {
 	return path
 }
 
+func templateForConstruction(t *testing.T) *batchv1.Job {
+	t.Helper()
+	job, err := loadImagebuilderJobTemplate(writeJobTemplate(t, validJobTemplate))
+	require.NoError(t, err)
+	return job
+}
+
+func constructionInput() imagebuilderJobInput {
+	return imagebuilderJobInput{
+		Name:         "imagebuild-test",
+		Namespace:    "test-namespace",
+		Image:        "registry.example.com/drycc/imagebuilder:test",
+		TarKey:       "home/test/tar",
+		GitShortHash: "deadbeef",
+		OutputImage:  "127.0.0.1:5555/test/test-web:git-deadbeef",
+		BuilderEnv: map[string]string{
+			"DRYCC_STACK":                 "buildpack",
+			"DRYCC_STORAGE_BUCKET":        "long-lived-bucket",
+			"DRYCC_STORAGE_ENDPOINT":      "https://long-lived-storage.example.com",
+			"DRYCC_STORAGE_ACCESSKEY":     "long-lived-storage-access",
+			"DRYCC_STORAGE_SECRETKEY":     "long-lived-storage-secret",
+			"DRYCC_STORAGE_PATH_STYLE":    "false",
+			"DRYCC_REGISTRY_LOCATION":     "on-cluster",
+			"DRYCC_REGISTRY_HOST":         "drycc-registry:5000",
+			"DRYCC_REGISTRY_PROXY_HOST":   "127.0.0.1:5555",
+			"DRYCC_REGISTRY_ORGANIZATION": "test",
+			"DRYCC_REGISTRY_USERNAME":     "long-lived-registry-user",
+			"DRYCC_REGISTRY_PASSWORD":     "long-lived-registry-password",
+		},
+		AppValues: []api.ConfigValue{
+			{Group: "global", ConfigVar: api.ConfigVar{Name: "GLOBAL_KEY", Value: "global-value"}},
+			{Group: "global", ConfigVar: api.ConfigVar{Name: "TAR_PATH", Value: "application-tar"}},
+			{Group: "global", ConfigVar: api.ConfigVar{Name: "DRYCC_STACK", Value: "global-stack"}},
+			{Group: "global", ConfigVar: api.ConfigVar{Name: "DRYCC_STORAGE_SECRETKEY", Value: "application-storage-secret"}},
+			{Group: "global", ConfigVar: api.ConfigVar{Name: "DRYCC_REGISTRY_PASSWORD", Value: "application-registry-secret"}},
+			{Group: "global", ConfigVar: api.ConfigVar{Name: "GATEWAY_PASS", Value: "application-gateway-secret"}},
+			{Group: "web", ConfigVar: api.ConfigVar{Name: "WEB_ONLY", Value: "not-included"}},
+		},
+		Debug: true,
+	}
+}
+
+func jobRoles(t *testing.T, job *batchv1.Job) (*corev1.Container, *corev1.Container, *corev1.Container) {
+	t.Helper()
+	require.Len(t, job.Spec.Template.Spec.InitContainers, 2)
+	require.Len(t, job.Spec.Template.Spec.Containers, 1)
+	return &job.Spec.Template.Spec.InitContainers[0],
+		&job.Spec.Template.Spec.InitContainers[1],
+		&job.Spec.Template.Spec.Containers[0]
+}
+
+func requireEnv(t *testing.T, container *corev1.Container, name string) corev1.EnvVar {
+	t.Helper()
+	for _, env := range container.Env {
+		if env.Name == name {
+			return env
+		}
+	}
+	t.Fatalf("%s has no environment variable %s", container.Name, name)
+	return corev1.EnvVar{}
+}
+
+func assertEnvValue(t *testing.T, container *corev1.Container, name, expected string) {
+	t.Helper()
+	env := requireEnv(t, container, name)
+	assert.Equal(t, expected, env.Value, "%s/%s", container.Name, name)
+	assert.Nil(t, env.ValueFrom, "%s/%s must be literal", container.Name, name)
+}
+
+func assertEnvAbsent(t *testing.T, container *corev1.Container, name string) {
+	t.Helper()
+	for _, env := range container.Env {
+		assert.NotEqual(t, name, env.Name, "%s must not receive %s", container.Name, name)
+	}
+}
+
+func assertSecretRef(t *testing.T, container *corev1.Container, name, secretName, key string) {
+	t.Helper()
+	env := requireEnv(t, container, name)
+	assert.Empty(t, env.Value, "%s/%s must not copy a Secret value", container.Name, name)
+	require.NotNil(t, env.ValueFrom, "%s/%s", container.Name, name)
+	require.NotNil(t, env.ValueFrom.SecretKeyRef, "%s/%s", container.Name, name)
+	assert.Equal(t, secretName, env.ValueFrom.SecretKeyRef.Name)
+	assert.Equal(t, key, env.ValueFrom.SecretKeyRef.Key)
+}
+
 func TestLoadImagebuilderJobTemplate(t *testing.T) {
 	job, err := loadImagebuilderJobTemplate(writeJobTemplate(t, validJobTemplate))
 	require.NoError(t, err)
 	assert.Equal(t, "Job", job.Kind)
 	assert.Equal(t, int64(42), *job.Spec.ActiveDeadlineSeconds)
 	assert.Equal(t, int32(100), *job.Spec.TTLSecondsAfterFinished)
-	assert.Equal(t, resource.MustParse("1Gi"), job.Spec.Template.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory])
-	assert.Len(t, job.Spec.Template.Spec.Volumes, 1)
+	source, gateway, build := jobRoles(t, job)
+	assert.Equal(t, "drycc-imagebuilder-source", source.Name)
+	assert.Equal(t, "drycc-imagebuilder-registry", gateway.Name)
+	assert.Equal(t, "drycc-imagebuilder", build.Name)
+	assert.Equal(t, resource.MustParse("1Gi"), build.Resources.Limits[corev1.ResourceMemory])
+	assert.Len(t, job.Spec.Template.Spec.Volumes, 3)
 
 	_, err = loadImagebuilderJobTemplate(writeJobTemplate(t,
 		strings.Replace(validJobTemplate, "restartPolicy: Never", "restartPolicy: OnFailure", 1)))
 	assert.NoError(t, err, "OnFailure is valid for a Job")
 }
 
-func TestLoadImagebuilderJobTemplateRejectsInvalidInput(t *testing.T) {
-	cases := map[string]string{
-		"invalid yaml":           "spec:\n  containers: [",
-		"wrong kind":             "apiVersion: batch/v1\nkind: CronJob\nspec: {}\n",
-		"zero containers":        "apiVersion: batch/v1\nkind: Job\nspec:\n  activeDeadlineSeconds: 42\n  template:\n    spec:\n      containers: []\n",
-		"multiple containers":    "apiVersion: batch/v1\nkind: Job\nspec:\n  activeDeadlineSeconds: 42\n  template:\n    spec:\n      containers:\n        - name: one\n        - name: two\n",
-		"missing deadline":       "apiVersion: batch/v1\nkind: Job\nspec:\n  template:\n    spec:\n      containers:\n        - name: one\n",
-		"zero deadline":          "apiVersion: batch/v1\nkind: Job\nspec:\n  activeDeadlineSeconds: 0\n  template:\n    spec:\n      containers:\n        - name: one\n",
-		"negative deadline":      "apiVersion: batch/v1\nkind: Job\nspec:\n  activeDeadlineSeconds: -1\n  template:\n    spec:\n      containers:\n        - name: one\n",
-		"template image":         "apiVersion: batch/v1\nkind: Job\nspec:\n  activeDeadlineSeconds: 42\n  template:\n    spec:\n      containers:\n        - name: one\n          image: should-not-be-set\n",
-		"missing restart policy": strings.Replace(validJobTemplate, "      restartPolicy: Never\n", "", 1),
-		"invalid restart policy": strings.Replace(validJobTemplate, "restartPolicy: Never", "restartPolicy: Always", 1),
-		"missing runtime volume": strings.Replace(validJobTemplate, "      volumes:\n        - name: imagebuilder-config\n          configMap:\n            name: imagebuilder-config\n", "", 1),
-		"missing runtime mount":  strings.Replace(validJobTemplate, "          volumeMounts:\n            - name: imagebuilder-config\n              mountPath: /etc/imagebuilder\n              readOnly: true\n", "", 1),
-	}
-	for name, contents := range cases {
+func TestLoadImagebuilderJobTemplateRejectsInvalidYAML(t *testing.T) {
+	for name, contents := range map[string]string{
+		"invalid yaml":     "spec:\n  containers: [",
+		"wrong kind":       "apiVersion: batch/v1\nkind: CronJob\nspec: {}\n",
+		"missing deadline": "apiVersion: batch/v1\nkind: Job\nspec:\n  template:\n    spec:\n      containers: []\n",
+	} {
 		t.Run(name, func(t *testing.T) {
 			_, err := loadImagebuilderJobTemplate(writeJobTemplate(t, contents))
 			assert.Error(t, err)
@@ -85,127 +254,297 @@ func TestLoadImagebuilderJobTemplateRejectsInvalidInput(t *testing.T) {
 	}
 }
 
-func templateForConstruction() *batchv1.Job {
-	deadline := int64(42)
-	privileged := true
-	return &batchv1.Job{
-		TypeMeta: metav1.TypeMeta{APIVersion: "batch/v1", Kind: "Job"},
-		Spec: batchv1.JobSpec{
-			ActiveDeadlineSeconds: &deadline,
-			Template: corev1.PodTemplateSpec{
-				Spec: corev1.PodSpec{
-					RestartPolicy: corev1.RestartPolicyNever,
-					NodeSelector:  map[string]string{"pool": "worker"},
-					Containers: []corev1.Container{{
-						Name:            "drycc-imagebuilder",
-						ImagePullPolicy: corev1.PullIfNotPresent,
-						SecurityContext: &corev1.SecurityContext{Privileged: &privileged},
-						Resources: corev1.ResourceRequirements{
-							Limits: corev1.ResourceList{corev1.ResourceMemory: resource.MustParse("1Gi")},
-						},
-						Env: []corev1.EnvVar{
-							{Name: "TAR_PATH", Value: "template-value"},
-							{Name: "STATIC_KEY", Value: "static-value"},
-						},
-						VolumeMounts: []corev1.VolumeMount{{
-							Name:      "imagebuilder-config",
-							MountPath: "/etc/imagebuilder",
-							ReadOnly:  true,
-						}},
-					}},
-					Volumes: []corev1.Volume{{
-						Name: "imagebuilder-config",
-						VolumeSource: corev1.VolumeSource{
-							ConfigMap: &corev1.ConfigMapVolumeSource{
-								LocalObjectReference: corev1.LocalObjectReference{Name: "imagebuilder-config"},
-							},
-						},
-					}},
-				},
-			},
+func TestValidateImagebuilderJobTemplateRequiresNamedRolesAndIsolation(t *testing.T) {
+	always := corev1.ContainerRestartPolicyAlways
+	cases := map[string]struct {
+		mutate        func(*batchv1.Job)
+		errorContains string
+	}{
+		"legacy single container": {
+			mutate:        func(job *batchv1.Job) { job.Spec.Template.Spec.InitContainers = nil },
+			errorContains: "legacy single-container",
 		},
+		"wrong source name": {
+			mutate:        func(job *batchv1.Job) { job.Spec.Template.Spec.InitContainers[0].Name = "source" },
+			errorContains: "drycc-imagebuilder-source",
+		},
+		"wrong gateway name": {
+			mutate:        func(job *batchv1.Job) { job.Spec.Template.Spec.InitContainers[1].Name = "gateway" },
+			errorContains: "drycc-imagebuilder-registry",
+		},
+		"wrong main name": {
+			mutate:        func(job *batchv1.Job) { job.Spec.Template.Spec.Containers[0].Name = "builder" },
+			errorContains: "drycc-imagebuilder",
+		},
+		"extra main container": {
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers = append(job.Spec.Template.Spec.Containers, corev1.Container{Name: "extra"})
+			},
+			errorContains: "exactly one main container",
+		},
+		"source is a sidecar": {
+			mutate:        func(job *batchv1.Job) { job.Spec.Template.Spec.InitContainers[0].RestartPolicy = &always },
+			errorContains: "regular init",
+		},
+		"gateway is a regular init": {
+			mutate:        func(job *batchv1.Job) { job.Spec.Template.Spec.InitContainers[1].RestartPolicy = nil },
+			errorContains: "native sidecar",
+		},
+		"missing startup probe": {
+			mutate:        func(job *batchv1.Job) { job.Spec.Template.Spec.InitContainers[1].StartupProbe = nil },
+			errorContains: "startupProbe",
+		},
+		"missing readiness probe": {
+			mutate:        func(job *batchv1.Job) { job.Spec.Template.Spec.InitContainers[1].ReadinessProbe = nil },
+			errorContains: "readinessProbe",
+		},
+		"template image": {
+			mutate:        func(job *batchv1.Job) { job.Spec.Template.Spec.InitContainers[1].Image = "should-not-be-set" },
+			errorContains: "must not set images",
+		},
+		"wrong role command": {
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.InitContainers[0].Args[2] = "exec /imagebuilder/prebuild /imagebuilder/build"
+			},
+			errorContains: "fetch-source",
+		},
+		"missing public config items": {
+			mutate:        func(job *batchv1.Job) { job.Spec.Template.Spec.Volumes[0].ConfigMap.Items = nil },
+			errorContains: "public imagebuilder config",
+		},
+		"real registry auth config": {
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Volumes[0].ConfigMap.Items = append(job.Spec.Template.Spec.Volumes[0].ConfigMap.Items,
+					corev1.KeyToPath{Key: "auths.json", Path: "auths.json"})
+			},
+			errorContains: "public imagebuilder config",
+		},
+		"gateway has workspace": {
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.InitContainers[1].VolumeMounts = append(job.Spec.Template.Spec.InitContainers[1].VolumeMounts,
+					corev1.VolumeMount{Name: "imagebuilder-source", MountPath: "/workspace"})
+			},
+			errorContains: "workspace",
+		},
+		"shared tmp mount": {
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.InitContainers[1].VolumeMounts = append(job.Spec.Template.Spec.InitContainers[1].VolumeMounts,
+					corev1.VolumeMount{Name: "imagebuilder-source", MountPath: "/tmp"})
+			},
+			errorContains: "gateway mounts",
+		},
+		"build receives storage secret": {
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers[0].Env = append(job.Spec.Template.Spec.Containers[0].Env,
+					corev1.EnvVar{Name: "DRYCC_STORAGE_SECRETKEY", Value: "secret"})
+			},
+			errorContains: "build container",
+		},
+		"build receives registry secret by reference": {
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers[0].Env = append(job.Spec.Template.Spec.Containers[0].Env,
+					corev1.EnvVar{Name: "DRYCC_REGISTRY_PASSWORD", ValueFrom: &corev1.EnvVarSource{
+						SecretKeyRef: &corev1.SecretKeySelector{LocalObjectReference: corev1.LocalObjectReference{Name: "registry-secret"}, Key: "password"},
+					}})
+			},
+			errorContains: "build container",
+		},
+		"build receives envFrom": {
+			mutate: func(job *batchv1.Job) {
+				job.Spec.Template.Spec.Containers[0].EnvFrom = []corev1.EnvFromSource{{}}
+			},
+			errorContains: "envFrom",
+		},
+		"zero deadline": {
+			mutate:        func(job *batchv1.Job) { *job.Spec.ActiveDeadlineSeconds = 0 },
+			errorContains: "activeDeadlineSeconds",
+		},
+		"invalid restart policy": {
+			mutate:        func(job *batchv1.Job) { job.Spec.Template.Spec.RestartPolicy = corev1.RestartPolicyAlways },
+			errorContains: "restartPolicy",
+		},
+	}
+
+	for name, test := range cases {
+		t.Run(name, func(t *testing.T) {
+			job := templateForConstruction(t)
+			test.mutate(job)
+			err := validateImagebuilderJobTemplate(job)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), test.errorContains)
+		})
 	}
 }
 
-func TestNewImagebuilderJobUsesTemplateAndDynamicInput(t *testing.T) {
-	template := templateForConstruction()
-	job, err := newImagebuilderJob(template, imagebuilderJobInput{
-		Name:         "imagebuild-test",
-		Namespace:    "test-namespace",
-		Image:        "registry.example.com/drycc/imagebuilder:test",
-		TarKey:       "home/test/tar",
-		GitShortHash: "deadbeef",
-		OutputImage:  "registry.example.com/apps/test:git-deadbeef",
-		BuilderEnv: map[string]string{
-			"DRYCC_STACK":             "buildpack",
-			"DRYCC_REGISTRY_LOCATION": "on-cluster",
-		},
-		AppValues: []api.ConfigValue{
-			{Group: "global", ConfigVar: api.ConfigVar{Name: "GLOBAL_KEY", Value: "global-value"}},
-			{Group: "global", ConfigVar: api.ConfigVar{Name: "TAR_PATH", Value: "global-tar"}},
-			{Group: "global", ConfigVar: api.ConfigVar{Name: "DRYCC_STACK", Value: "global-stack"}},
-			{Group: "web", ConfigVar: api.ConfigVar{Name: "WEB_ONLY", Value: "not-included"}},
-		},
-		Debug: true,
-	})
+func TestNewImagebuilderJobRoutesDynamicInputByRole(t *testing.T) {
+	template := templateForConstruction(t)
+	job, err := newImagebuilderJob(template, constructionInput())
 	require.NoError(t, err)
 
 	assert.Equal(t, "imagebuild-test", job.Name)
 	assert.Equal(t, "test-namespace", job.Namespace)
-	assert.Equal(t, "drycc-imagebuilder", job.Labels["app"])
 	assert.Equal(t, "imagebuild-test", job.Labels["job-name"])
 	assert.Equal(t, "imagebuild-test", job.Spec.Template.Labels["job-name"])
-	container := job.Spec.Template.Spec.Containers[0]
-	assert.Equal(t, "registry.example.com/drycc/imagebuilder:test", container.Image)
-	assert.Equal(t, corev1.PullIfNotPresent, container.ImagePullPolicy)
 	assert.Equal(t, "worker", job.Spec.Template.Spec.NodeSelector["pool"])
-	assert.Equal(t, resource.MustParse("1Gi"), container.Resources.Limits[corev1.ResourceMemory])
-	assert.True(t, *container.SecurityContext.Privileged)
+	source, gateway, build := jobRoles(t, job)
+	for _, container := range []*corev1.Container{source, gateway, build} {
+		assert.Equal(t, "registry.example.com/drycc/imagebuilder:test", container.Image)
+	}
+	assert.Equal(t, corev1.PullIfNotPresent, build.ImagePullPolicy)
+	assert.True(t, *build.SecurityContext.Privileged)
 
-	for key, expected := range map[string]string{
-		"TAR_PATH":                "home/test/tar",
-		"SOURCE_VERSION":          "deadbeef",
-		"IMAGE_NAME":              "registry.example.com/apps/test:git-deadbeef",
-		"DRYCC_STACK":             "buildpack",
-		"DRYCC_REGISTRY_LOCATION": "on-cluster",
-		"GLOBAL_KEY":              "global-value",
-		"STATIC_KEY":              "static-value",
-		"DRYCC_DEBUG":             "1",
+	assertEnvValue(t, source, "TAR_PATH", "home/test/tar")
+	assertSecretRef(t, source, "DRYCC_STORAGE_BUCKET", "builder-secret", "storage-bucket")
+	assertSecretRef(t, source, "DRYCC_STORAGE_ENDPOINT", "builder-secret", "storage-endpoint")
+	assertSecretRef(t, source, "DRYCC_STORAGE_ACCESSKEY", "storage-creds", "accesskey")
+	assertSecretRef(t, source, "DRYCC_STORAGE_SECRETKEY", "storage-creds", "secretkey")
+	assertEnvValue(t, source, "DRYCC_STORAGE_PATH_STYLE", "false")
+	for _, name := range []string{"IMAGE_NAME", "SOURCE_VERSION", "GLOBAL_KEY", "GATEWAY_HOST", "GATEWAY_USER", "GATEWAY_PASS", "DRYCC_REGISTRY_USERNAME", "DRYCC_REGISTRY_PASSWORD"} {
+		assertEnvAbsent(t, source, name)
+	}
+
+	assertEnvValue(t, gateway, "IMAGE_NAME", constructionInput().OutputImage)
+	assertEnvValue(t, gateway, "DRYCC_REGISTRY_LOCATION", "on-cluster")
+	assertSecretRef(t, gateway, "DRYCC_REGISTRY_HOST", "builder-secret", "registry-host")
+	assertSecretRef(t, gateway, "DRYCC_REGISTRY_USERNAME", "registry-secret", "username")
+	assertSecretRef(t, gateway, "DRYCC_REGISTRY_PASSWORD", "registry-secret", "password")
+	for _, name := range []string{"TAR_PATH", "DRYCC_STORAGE_ACCESSKEY", "DRYCC_STORAGE_SECRETKEY", "DRYCC_REGISTRY_PROXY_HOST", "DRYCC_REGISTRY_ORGANIZATION", "GLOBAL_KEY", "DRYCC_DEBUG"} {
+		assertEnvAbsent(t, gateway, name)
+	}
+
+	assertEnvValue(t, build, "IMAGE_NAME", constructionInput().OutputImage)
+	assertEnvValue(t, build, "DRYCC_STACK", "buildpack")
+	assertEnvValue(t, build, "DRYCC_REGISTRY_LOCATION", "on-cluster")
+	assertEnvValue(t, build, "GLOBAL_KEY", "global-value")
+	assertEnvValue(t, build, "STATIC_KEY", "static-value")
+	assertEnvValue(t, build, "DRYCC_DEBUG", "1")
+	for _, name := range []string{
+		"TAR_PATH", "SOURCE_VERSION", "WEB_ONLY", "DRYCC_STORAGE_BUCKET", "DRYCC_STORAGE_ENDPOINT",
+		"DRYCC_STORAGE_ACCESSKEY", "DRYCC_STORAGE_SECRETKEY", "DRYCC_REGISTRY_HOST", "DRYCC_REGISTRY_PROXY_HOST",
+		"DRYCC_REGISTRY_ORGANIZATION", "DRYCC_REGISTRY_USERNAME", "DRYCC_REGISTRY_PASSWORD",
 	} {
-		value, err := envValueFromKey(job, key)
-		require.NoError(t, err)
-		assert.Equal(t, expected, value)
+		assertEnvAbsent(t, build, name)
 	}
-	_, err = envValueFromKey(job, "WEB_ONLY")
-	assert.Error(t, err)
 
-	for _, name := range []string{"TAR_PATH", "SOURCE_VERSION", "IMAGE_NAME", "DRYCC_STACK", "DRYCC_DEBUG"} {
-		count := 0
-		for _, env := range job.Spec.Template.Spec.Containers[0].Env {
-			if env.Name == name {
-				count++
-			}
+	gatewayUser := requireEnv(t, gateway, "GATEWAY_USER")
+	gatewayPass := requireEnv(t, gateway, "GATEWAY_PASS")
+	assertEnvValue(t, build, "GATEWAY_USER", gatewayUser.Value)
+	assertEnvValue(t, build, "GATEWAY_PASS", gatewayPass.Value)
+	assertEnvValue(t, gateway, "GATEWAY_HOST", "127.0.0.1:5555")
+	assertEnvValue(t, build, "GATEWAY_HOST", "127.0.0.1:5555")
+
+	for _, container := range []*corev1.Container{source, gateway, build} {
+		seen := map[string]bool{}
+		for _, env := range container.Env {
+			assert.False(t, seen[env.Name], "%s appears more than once in %s", env.Name, container.Name)
+			seen[env.Name] = true
 		}
-		assert.Equal(t, 1, count, "%s must appear exactly once", name)
 	}
 
-	container.Resources.Limits[corev1.ResourceMemory] = resource.MustParse("2Gi")
+	build.Resources.Limits[corev1.ResourceMemory] = resource.MustParse("2Gi")
+	build.Env[0].Value = "changed"
+	source.Image = "changed"
 	job.Labels["app"] = "changed"
 	job.Spec.Template.Labels["app"] = "changed"
-	job.Spec.Template.Spec.Containers[0].Env[0].Value = "changed"
 	job.Spec.Template.Spec.Volumes[0].Name = "changed"
 	assert.Equal(t, resource.MustParse("1Gi"), template.Spec.Template.Spec.Containers[0].Resources.Limits[corev1.ResourceMemory])
-	assert.Equal(t, corev1.PullIfNotPresent, template.Spec.Template.Spec.Containers[0].ImagePullPolicy)
+	assert.Empty(t, template.Spec.Template.Spec.Containers[0].Image)
+	assert.Empty(t, template.Spec.Template.Spec.InitContainers[0].Image)
+	assert.Nil(t, template.Labels)
 	assert.Nil(t, template.Spec.Template.Labels)
-	assert.Equal(t, "template-value", template.Spec.Template.Spec.Containers[0].Env[0].Value)
+	assert.Equal(t, "127.0.0.1:5555", template.Spec.Template.Spec.Containers[0].Env[0].Value)
+	assert.Equal(t, "static-value", requireEnv(t, &template.Spec.Template.Spec.Containers[0], "STATIC_KEY").Value)
 	assert.Equal(t, "imagebuilder-config", template.Spec.Template.Spec.Volumes[0].Name)
 }
 
-func TestNewImagebuilderJobRejectsInvalidTemplate(t *testing.T) {
-	template := templateForConstruction()
-	template.Spec.Template.Spec.Containers = nil
-	_, err := newImagebuilderJob(template, imagebuilderJobInput{})
-	assert.Error(t, err)
+func TestNewImagebuilderJobIsolatesWorkspaceAndPublicConfig(t *testing.T) {
+	job, err := newImagebuilderJob(templateForConstruction(t), constructionInput())
+	require.NoError(t, err)
+	source, gateway, build := jobRoles(t, job)
+
+	require.Len(t, source.VolumeMounts, 1)
+	assert.Equal(t, "imagebuilder-source", source.VolumeMounts[0].Name)
+	assert.Equal(t, "/workspace", source.VolumeMounts[0].MountPath)
+	assert.False(t, source.VolumeMounts[0].ReadOnly)
+	require.Len(t, gateway.VolumeMounts, 1)
+	assert.Equal(t, "drycc-registry-tls", gateway.VolumeMounts[0].Name)
+	assert.Equal(t, "/etc/imagebuilder/tls", gateway.VolumeMounts[0].MountPath)
+	assert.True(t, gateway.VolumeMounts[0].ReadOnly)
+	require.Len(t, build.VolumeMounts, 2)
+	assert.Equal(t, "imagebuilder-config", build.VolumeMounts[0].Name)
+	assert.Equal(t, "imagebuilder-source", build.VolumeMounts[1].Name)
+
+	for _, volume := range job.Spec.Template.Spec.Volumes {
+		switch volume.Name {
+		case "imagebuilder-source":
+			assert.NotNil(t, volume.EmptyDir)
+		case "imagebuilder-config":
+			require.NotNil(t, volume.ConfigMap)
+			assert.ElementsMatch(t, []string{"buildpacks", "lifecycle", "registries.conf"}, []string{
+				volume.ConfigMap.Items[0].Key, volume.ConfigMap.Items[1].Key, volume.ConfigMap.Items[2].Key,
+			})
+		case "drycc-registry-tls":
+			require.NotNil(t, volume.Secret)
+			assert.Equal(t, "drycc-registry-tls", volume.Secret.SecretName)
+			require.Len(t, volume.Secret.Items, 1)
+			assert.Equal(t, "ca.crt", volume.Secret.Items[0].Key)
+		default:
+			t.Fatalf("unexpected shared volume %s", volume.Name)
+		}
+	}
+}
+
+func TestNewImagebuilderJobGeneratesRandomGatewayCredentials(t *testing.T) {
+	template := templateForConstruction(t)
+	first, err := newImagebuilderJob(template, constructionInput())
+	require.NoError(t, err)
+	second, err := newImagebuilderJob(template, constructionInput())
+	require.NoError(t, err)
+
+	_, firstGateway, firstBuild := jobRoles(t, first)
+	_, secondGateway, _ := jobRoles(t, second)
+	for _, name := range []string{"GATEWAY_USER", "GATEWAY_PASS"} {
+		firstValue := requireEnv(t, firstGateway, name).Value
+		assert.Equal(t, firstValue, requireEnv(t, firstBuild, name).Value)
+		assert.NotEqual(t, firstValue, requireEnv(t, secondGateway, name).Value, "%s must be random per Job", name)
+		decoded, err := base64.RawURLEncoding.DecodeString(firstValue)
+		require.NoError(t, err, "%s must use a log-safe encoding", name)
+		assert.Len(t, decoded, 32, "%s must carry 256 bits of randomness", name)
+	}
+}
+
+func TestNewImagebuilderJobValidatesGatewayHostAndSecretRefs(t *testing.T) {
+	t.Run("host must match the on-cluster image proxy", func(t *testing.T) {
+		input := constructionInput()
+		input.BuilderEnv["DRYCC_REGISTRY_PROXY_HOST"] = "127.0.0.1:6666"
+		_, err := newImagebuilderJob(templateForConstruction(t), input)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "IMAGE_NAME")
+	})
+
+	t.Run("host must be loopback", func(t *testing.T) {
+		input := constructionInput()
+		input.BuilderEnv["DRYCC_REGISTRY_PROXY_HOST"] = "0.0.0.0:5555"
+		input.OutputImage = "0.0.0.0:5555/test/test-web:git-deadbeef"
+		_, err := newImagebuilderJob(templateForConstruction(t), input)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "127.0.0.1")
+	})
+
+	t.Run("long-lived credentials require secret refs", func(t *testing.T) {
+		template := templateForConstruction(t)
+		source, _, _ := jobRoles(t, template)
+		for index, env := range source.Env {
+			if env.Name == "DRYCC_STORAGE_SECRETKEY" {
+				source.Env[index].Value = "template-secret"
+				source.Env[index].ValueFrom = nil
+			}
+		}
+		_, err := newImagebuilderJob(template, constructionInput())
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "DRYCC_STORAGE_SECRETKEY")
+		assert.Contains(t, err.Error(), "secretKeyRef")
+	})
 }
 
 func TestImagebuilderJobWaitDuration(t *testing.T) {

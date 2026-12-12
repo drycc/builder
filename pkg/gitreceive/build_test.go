@@ -13,6 +13,7 @@ import (
 	"github.com/drycc/controller-sdk-go/api"
 	"github.com/drycc/pkg/log"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"gopkg.in/yaml.v3"
 )
 
@@ -141,6 +142,39 @@ func TestPrettyPrintJSON(t *testing.T) {
 	if output != expected {
 		t.Errorf("expected\n%s, got\n%s", expected, output)
 	}
+}
+
+func TestPrettyPrintJSONRedactsImagebuilderJobEnvironment(t *testing.T) {
+	job, err := newImagebuilderJob(templateForConstruction(t), constructionInput())
+	require.NoError(t, err)
+	_, gateway, build := jobRoles(t, job)
+	gatewayPassword := requireEnv(t, gateway, "GATEWAY_PASS").Value
+	originalGatewayPassword := gatewayPassword
+
+	output, err := prettyPrintJSON(job)
+	require.NoError(t, err)
+	for _, value := range []string{
+		gatewayPassword,
+		requireEnv(t, gateway, "GATEWAY_USER").Value,
+		"global-value",
+		"home/test/tar",
+		"long-lived-storage-secret",
+		"long-lived-registry-password",
+		"application-registry-secret",
+	} {
+		assert.NotContains(t, output, value)
+	}
+	assert.Contains(t, output, `"value": "[REDACTED]"`)
+	assert.Contains(t, output, `"name": "registry-secret"`)
+	assert.Equal(t, originalGatewayPassword, requireEnv(t, gateway, "GATEWAY_PASS").Value,
+		"debug rendering must not mutate the Job sent to Kubernetes")
+	assert.Equal(t, "global-value", requireEnv(t, build, "GLOBAL_KEY").Value)
+}
+
+func TestImagebuilderPodLogOptionsSelectMainContainer(t *testing.T) {
+	options := imagebuilderPodLogOptions()
+	assert.Equal(t, "drycc-imagebuilder", options.Container)
+	assert.True(t, options.Follow)
 }
 
 func captureOutput(f func()) string {

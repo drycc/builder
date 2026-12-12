@@ -23,6 +23,7 @@ import (
 	"github.com/drycc/controller-sdk-go/hooks"
 	"github.com/drycc/pkg/log"
 	"gopkg.in/yaml.v3"
+	batchv1 "k8s.io/api/batch/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -199,10 +200,9 @@ func build(
 		return err
 	}
 
+	logOptions := imagebuilderPodLogOptions()
 	req := kubeClient.CoreV1().RESTClient().Get().Namespace(newJob.Namespace).Name(builderPod.Name).Resource("pods").SubResource("log").VersionedParams(
-		&corev1.PodLogOptions{
-			Follow: true,
-		}, scheme.ParameterCodec)
+		&logOptions, scheme.ParameterCodec)
 
 	rc, err := req.Stream(context.TODO())
 	if err != nil {
@@ -235,11 +235,8 @@ func build(
 		return fmt.Errorf("error getting builder pod status (%s)", err)
 	}
 
-	for _, containerStatus := range buildPod.Status.ContainerStatuses {
-		state := containerStatus.State.Terminated
-		if state.ExitCode != 0 {
-			return fmt.Errorf("build pod exited with code %d, stopping build", state.ExitCode)
-		}
+	if err := checkImagebuilderPodStatus(buildPod); err != nil {
+		return err
 	}
 	log.Debug("Done")
 
@@ -273,7 +270,90 @@ func build(
 	return nil
 }
 
+func imagebuilderPodLogOptions() corev1.PodLogOptions {
+	return corev1.PodLogOptions{Container: buildContainerName, Follow: true}
+}
+
+func checkImagebuilderPodStatus(pod *corev1.Pod) error {
+	if pod == nil {
+		return fmt.Errorf("build pod status is empty")
+	}
+	var sourceStatus, gatewayStatus, buildStatus *corev1.ContainerStatus
+	for index := range pod.Status.InitContainerStatuses {
+		status := &pod.Status.InitContainerStatuses[index]
+		switch status.Name {
+		case sourceContainerName:
+			sourceStatus = status
+		case gatewayContainerName:
+			gatewayStatus = status
+		}
+	}
+	for index := range pod.Status.ContainerStatuses {
+		status := &pod.Status.ContainerStatuses[index]
+		if status.Name == buildContainerName {
+			buildStatus = status
+			break
+		}
+	}
+	if sourceStatus != nil && sourceStatus.State.Terminated != nil && sourceStatus.State.Terminated.ExitCode != 0 {
+		return fmt.Errorf("%s exited with code %d, stopping build", sourceContainerName, sourceStatus.State.Terminated.ExitCode)
+	}
+	if buildStatus != nil && buildStatus.State.Terminated != nil && buildStatus.State.Terminated.ExitCode != 0 {
+		return fmt.Errorf("%s exited with code %d, stopping build", buildContainerName, buildStatus.State.Terminated.ExitCode)
+	}
+	buildSucceeded := pod.Status.Phase == corev1.PodSucceeded && buildStatus != nil &&
+		buildStatus.State.Terminated != nil && buildStatus.State.Terminated.ExitCode == 0
+	if !buildSucceeded && gatewayStatus != nil && gatewayStatus.State.Terminated != nil && gatewayStatus.State.Terminated.ExitCode != 0 {
+		return fmt.Errorf("%s exited with code %d, stopping build", gatewayContainerName, gatewayStatus.State.Terminated.ExitCode)
+	}
+	if len(pod.Status.InitContainerStatuses) == 0 && len(pod.Status.ContainerStatuses) == 0 && pod.Status.Phase == corev1.PodFailed {
+		return fmt.Errorf("build pod failed: %s: %s", pod.Status.Reason, pod.Status.Message)
+	}
+	if buildStatus == nil || buildStatus.State.Terminated == nil {
+		return fmt.Errorf("%s has no terminal status", buildContainerName)
+	}
+	if pod.Status.Phase == corev1.PodSucceeded {
+		if sourceStatus == nil || sourceStatus.State.Terminated == nil {
+			return fmt.Errorf("%s has no terminal status", sourceContainerName)
+		}
+		return nil
+	}
+	if pod.Status.Phase == corev1.PodFailed {
+		if pod.Status.Reason != "" || pod.Status.Message != "" {
+			return fmt.Errorf("build pod failed: %s: %s", pod.Status.Reason, pod.Status.Message)
+		}
+		return fmt.Errorf("build pod failed")
+	}
+	return fmt.Errorf("build pod is not terminal")
+}
+
+func redactImagebuilderJob(job *batchv1.Job) *batchv1.Job {
+	if job == nil {
+		return nil
+	}
+	redacted := job.DeepCopy()
+	for _, containers := range [][]corev1.Container{
+		redacted.Spec.Template.Spec.InitContainers,
+		redacted.Spec.Template.Spec.Containers,
+	} {
+		for containerIndex := range containers {
+			for envIndex := range containers[containerIndex].Env {
+				if containers[containerIndex].Env[envIndex].Value != "" {
+					containers[containerIndex].Env[envIndex].Value = "[REDACTED]"
+				}
+			}
+		}
+	}
+	return redacted
+}
+
 func prettyPrintJSON(data any) (string, error) {
+	switch job := data.(type) {
+	case *batchv1.Job:
+		data = redactImagebuilderJob(job)
+	case batchv1.Job:
+		data = redactImagebuilderJob(&job)
+	}
 	output := &bytes.Buffer{}
 	if err := json.NewEncoder(output).Encode(data); err != nil {
 		return "", err

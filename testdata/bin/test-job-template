@@ -2,7 +2,11 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
-TMP_DIR="$(mktemp -d /tmp/builder-job-template.XXXXXX)"
+TMP_PARENT="${TMPDIR:-/tmp}"
+if [[ -z "${TMPDIR:-}" && -d /tmp/opencode ]]; then
+  TMP_PARENT=/tmp/opencode
+fi
+TMP_DIR="$(mktemp -d "${TMP_PARENT}/builder-job-template.XXXXXX")"
 trap 'rm -rf "${TMP_DIR}"' EXIT
 
 assert_contains() {
@@ -13,35 +17,160 @@ assert_contains() {
   fi
 }
 
+assert_not_contains() {
+  local file="$1" text="$2"
+  if grep -Fq -- "${text}" "${file}"; then
+    echo "unexpected <${text}> in ${file}" >&2
+    exit 1
+  fi
+}
+
+extract_job() {
+  local rendered="$1" destination="$2"
+  awk '
+    /^  job\.yaml: \|$/ { in_job = 1; next }
+    in_job && /^    / { sub(/^    /, ""); print; next }
+    in_job { exit }
+  ' "${rendered}" > "${destination}"
+  test -s "${destination}"
+}
+
+extract_role() {
+  local job="$1" role="$2" destination="$3"
+  awk -v start="        - name: ${role}" '
+    $0 == start { in_role = 1 }
+    in_role && $0 != start && /^        - name: / { exit }
+    in_role && /^      volumes:/ { exit }
+    in_role { print }
+  ' "${job}" > "${destination}"
+  test -s "${destination}"
+}
+
+render_chart() {
+  local output="$1"
+  shift
+  helm template "${TMP_DIR}/chart" \
+    --set global.certManagerEnabled=false \
+    "$@" > "${output}"
+  extract_job "${output}" "${output}.job"
+  extract_role "${output}.job" drycc-imagebuilder-source "${output}.source"
+  extract_role "${output}.job" drycc-imagebuilder-registry "${output}.gateway"
+  extract_role "${output}.job" drycc-imagebuilder "${output}.build"
+}
+
+assert_three_role_job() {
+  local prefix="$1"
+  for role in source gateway build; do
+    assert_contains "${prefix}.${role}" 'command: ["init-stack"]'
+  done
+  assert_contains "${prefix}.source" 'exec /imagebuilder/prebuild /imagebuilder/fetch-source'
+  assert_contains "${prefix}.gateway" 'exec /imagebuilder/prebuild /imagebuilder/registry'
+  assert_contains "${prefix}.build" 'exec /imagebuilder/prebuild /imagebuilder/build'
+  assert_contains "${prefix}.source" 'name: imagebuilder-source'
+  assert_contains "${prefix}.source" 'mountPath: /workspace'
+  assert_not_contains "${prefix}.source" 'IMAGE_NAME'
+  assert_not_contains "${prefix}.source" 'GATEWAY_'
+  assert_not_contains "${prefix}.source" 'DRYCC_REGISTRY_'
+  assert_contains "${prefix}.gateway" 'restartPolicy: Always'
+  assert_contains "${prefix}.gateway" 'startupProbe:'
+  assert_contains "${prefix}.gateway" 'readinessProbe:'
+  assert_contains "${prefix}.gateway" 'curl -s -o /dev/null'
+  assert_contains "${prefix}.gateway" '-u "${GATEWAY_USER}:${GATEWAY_PASS}"'
+  assert_contains "${prefix}.gateway" 'http://${GATEWAY_HOST}/v2/'
+  assert_not_contains "${prefix}.gateway" 'curl -f'
+  assert_not_contains "${prefix}.gateway" 'imagebuilder-source'
+  assert_not_contains "${prefix}.gateway" 'DRYCC_STORAGE_'
+  assert_contains "${prefix}.build" 'name: imagebuilder-config'
+  assert_contains "${prefix}.build" 'name: imagebuilder-source'
+  assert_contains "${prefix}.build" 'mountPath: /workspace'
+  assert_not_contains "${prefix}.build" 'TAR_PATH'
+  assert_not_contains "${prefix}.build" 'DRYCC_STORAGE_'
+  assert_not_contains "${prefix}.build" 'DRYCC_REGISTRY_USERNAME'
+  assert_not_contains "${prefix}.build" 'DRYCC_REGISTRY_PASSWORD'
+  assert_not_contains "${prefix}.build" 'DRYCC_REGISTRY_HOST'
+  assert_not_contains "${prefix}.build" 'auths.json'
+  assert_not_contains "${prefix}.build" 'drycc-registry-tls'
+  assert_contains "${prefix}.job" 'emptyDir: {}'
+  assert_contains "${prefix}.job" 'key: buildpacks'
+  assert_contains "${prefix}.job" 'key: lifecycle'
+  assert_contains "${prefix}.job" 'key: registries.conf'
+  assert_not_contains "${prefix}.job" 'key: auths.json'
+  assert_not_contains "${prefix}.job" 'mountPath: /tmp'
+  assert_not_contains "${prefix}.job" 'mountPath: /home'
+}
+
 mkdir -p "${TMP_DIR}/chart"
 cp -a "${REPO_ROOT}/charts/builder/." "${TMP_DIR}/chart/"
 helm dependency build "${TMP_DIR}/chart" > "${TMP_DIR}/dependency.log"
 helm lint "${TMP_DIR}/chart" --set global.certManagerEnabled=false > "${TMP_DIR}/lint.log"
-helm template "${TMP_DIR}/chart" --set global.certManagerEnabled=false > "${TMP_DIR}/default.yaml"
 
+render_chart "${TMP_DIR}/default.yaml"
 assert_contains "${TMP_DIR}/default.yaml" "name: builder-config"
 assert_contains "${TMP_DIR}/default.yaml" "job.yaml: |"
-assert_contains "${TMP_DIR}/default.yaml" "activeDeadlineSeconds: 3600"
-assert_contains "${TMP_DIR}/default.yaml" "ttlSecondsAfterFinished: 21600"
-assert_contains "${TMP_DIR}/default.yaml" "automountServiceAccountToken: false"
-assert_contains "${TMP_DIR}/default.yaml" 'memory: 8Gi'
-assert_contains "${TMP_DIR}/default.yaml" 'ephemeral-storage: 20Gi'
+assert_contains "${TMP_DIR}/default.yaml.job" "activeDeadlineSeconds: 3600"
+assert_contains "${TMP_DIR}/default.yaml.job" "ttlSecondsAfterFinished: 21600"
+assert_contains "${TMP_DIR}/default.yaml.job" "automountServiceAccountToken: false"
+assert_contains "${TMP_DIR}/default.yaml.build" 'memory: 8Gi'
+assert_contains "${TMP_DIR}/default.yaml.build" 'ephemeral-storage: 20Gi'
 assert_contains "${TMP_DIR}/default.yaml" "mountPath: /etc/builder"
-assert_contains "${TMP_DIR}/default.yaml" "readOnly: true"
+assert_contains "${TMP_DIR}/default.yaml.source" 'name: storage-creds'
+assert_contains "${TMP_DIR}/default.yaml.source" 'key: accesskey'
+assert_contains "${TMP_DIR}/default.yaml.source" 'key: secretkey'
+assert_contains "${TMP_DIR}/default.yaml.gateway" 'name: registry-secret'
+assert_contains "${TMP_DIR}/default.yaml.gateway" 'value: drycc-registry:5000'
+assert_contains "${TMP_DIR}/default.yaml.gateway" 'value: "127.0.0.1:5555"'
+assert_contains "${TMP_DIR}/default.yaml.build" 'value: "127.0.0.1:5555"'
+assert_contains "${TMP_DIR}/default.yaml.job" 'secretName: drycc-registry-tls'
+assert_contains "${TMP_DIR}/default.yaml.gateway" 'mountPath: /etc/imagebuilder/tls'
+assert_contains "${TMP_DIR}/default.yaml.job" 'key: ca.crt'
+assert_three_role_job "${TMP_DIR}/default.yaml"
 
-cat > "${TMP_DIR}/override.yaml" <<'EOF'
+render_chart "${TMP_DIR}/external-storage.yaml" \
+  --set storageEndpoint=https://storage.example.com \
+  --set storageAccesskey=long-lived-storage-access \
+  --set storageSecretkey=long-lived-storage-secret
+assert_contains "${TMP_DIR}/external-storage.yaml.source" 'name: builder-secret'
+for key in storage-bucket storage-endpoint storage-accesskey storage-secretkey storage-path-style; do
+  assert_contains "${TMP_DIR}/external-storage.yaml.source" "key: ${key}"
+done
+assert_not_contains "${TMP_DIR}/external-storage.yaml.job" 'long-lived-storage-access'
+assert_not_contains "${TMP_DIR}/external-storage.yaml.job" 'long-lived-storage-secret'
+assert_three_role_job "${TMP_DIR}/external-storage.yaml"
+
+render_chart "${TMP_DIR}/external-registry.yaml" \
+  --set registry.enabled=false \
+  --set registryHost=registry.example.com:5000 \
+  --set registryUsername=long-lived-registry-user \
+  --set registryPassword=long-lived-registry-password
+assert_contains "${TMP_DIR}/external-registry.yaml.gateway" 'name: builder-secret'
+for key in registry-host registry-username registry-password; do
+  assert_contains "${TMP_DIR}/external-registry.yaml.gateway" "key: ${key}"
+done
+assert_not_contains "${TMP_DIR}/external-registry.yaml.job" 'long-lived-registry-user'
+assert_not_contains "${TMP_DIR}/external-registry.yaml.job" 'long-lived-registry-password'
+assert_not_contains "${TMP_DIR}/external-registry.yaml.job" 'secretName: drycc-registry-tls'
+assert_not_contains "${TMP_DIR}/external-registry.yaml.gateway" 'mountPath: /etc/imagebuilder/tls'
+assert_three_role_job "${TMP_DIR}/external-registry.yaml"
+
+sed 's/activeDeadlineSeconds: 3600/activeDeadlineSeconds: {{ .Values.config.testDeadline }}/' \
+  "${REPO_ROOT}/charts/builder/files/job.yaml" > "${TMP_DIR}/override.yaml"
+render_chart "${TMP_DIR}/custom.yaml" \
+  --set config.testDeadline=42 \
+  --set-file config.jobTemplate="${TMP_DIR}/override.yaml"
+assert_contains "${TMP_DIR}/custom.yaml.job" "activeDeadlineSeconds: 42"
+assert_contains "${TMP_DIR}/custom.yaml.build" 'memory: 8Gi'
+assert_three_role_job "${TMP_DIR}/custom.yaml"
+
+cat > "${TMP_DIR}/legacy.yaml" <<'EOF'
 apiVersion: batch/v1
 kind: Job
 spec:
-  activeDeadlineSeconds: {{ .Values.config.testDeadline }}
+  activeDeadlineSeconds: 42
   template:
     spec:
       restartPolicy: Never
       containers:
         - name: drycc-imagebuilder
-          resources:
-            limits:
-              memory: 1Gi
           volumeMounts:
             - name: imagebuilder-config
               mountPath: /etc/imagebuilder
@@ -52,11 +181,13 @@ spec:
             name: imagebuilder-config
 EOF
 
-helm template "${TMP_DIR}/chart" \
+if helm template "${TMP_DIR}/chart" \
   --set global.certManagerEnabled=false \
-  --set config.testDeadline=42 \
-  --set-file config.jobTemplate="${TMP_DIR}/override.yaml" > "${TMP_DIR}/custom.yaml"
-assert_contains "${TMP_DIR}/custom.yaml" "activeDeadlineSeconds: 42"
-assert_contains "${TMP_DIR}/custom.yaml" 'memory: 1Gi'
+  --set-file config.jobTemplate="${TMP_DIR}/legacy.yaml" \
+  > "${TMP_DIR}/legacy.out" 2> "${TMP_DIR}/legacy.err"; then
+  echo "legacy single-container config.jobTemplate was unexpectedly accepted" >&2
+  exit 1
+fi
+assert_contains "${TMP_DIR}/legacy.err" 'legacy single-container'
 
 printf 'job template chart checks passed\n'
