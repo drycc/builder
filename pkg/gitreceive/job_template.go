@@ -38,6 +38,7 @@ const (
 	registryLocation          = "DRYCC_REGISTRY_LOCATION"
 	registryProxyHost         = "DRYCC_REGISTRY_PROXY_HOST"
 	stackName                 = "DRYCC_STACK"
+	gatewayProbeCommand       = `curl -s -o /dev/null -u "${GATEWAY_USER}:${GATEWAY_PASS}" "http://${GATEWAY_HOST}/v2/"`
 )
 
 type imagebuilderJobInput struct {
@@ -166,10 +167,62 @@ func isBuildAppValueAllowed(name string) bool {
 	return true
 }
 
+func secretRefIs(ref *corev1.SecretKeySelector, name, key string) bool {
+	return ref != nil && ref.Name == name && ref.Key == key
+}
+
+func hasAllowedRoleSecretRef(containerName, envName string, ref *corev1.SecretKeySelector) bool {
+	if containerName == sourceContainerName {
+		switch envName {
+		case "DRYCC_STORAGE_BUCKET":
+			return secretRefIs(ref, "builder-secret", "storage-bucket")
+		case "DRYCC_STORAGE_ENDPOINT":
+			return secretRefIs(ref, "builder-secret", "storage-endpoint")
+		case "DRYCC_STORAGE_ACCESSKEY":
+			return secretRefIs(ref, "builder-secret", "storage-accesskey") || secretRefIs(ref, "storage-creds", "accesskey")
+		case "DRYCC_STORAGE_SECRETKEY":
+			return secretRefIs(ref, "builder-secret", "storage-secretkey") || secretRefIs(ref, "storage-creds", "secretkey")
+		case "DRYCC_STORAGE_PATH_STYLE":
+			return secretRefIs(ref, "builder-secret", "storage-path-style")
+		}
+	}
+	if containerName == gatewayContainerName {
+		switch envName {
+		case "DRYCC_REGISTRY_HOST":
+			return secretRefIs(ref, "builder-secret", "registry-host")
+		case "DRYCC_REGISTRY_USERNAME":
+			return secretRefIs(ref, "builder-secret", "registry-username") || secretRefIs(ref, "registry-secret", "username")
+		case "DRYCC_REGISTRY_PASSWORD":
+			return secretRefIs(ref, "builder-secret", "registry-password") || secretRefIs(ref, "registry-secret", "password")
+		}
+	}
+	return false
+}
+
+func validateRoleValueFrom(container corev1.Container) error {
+	for _, env := range container.Env {
+		if env.ValueFrom == nil {
+			continue
+		}
+		if container.Name == buildContainerName {
+			return fmt.Errorf("build container environment %s must not use valueFrom", env.Name)
+		}
+		valueFrom := env.ValueFrom
+		if valueFrom.SecretKeyRef == nil || valueFrom.ConfigMapKeyRef != nil || valueFrom.FieldRef != nil || valueFrom.ResourceFieldRef != nil ||
+			!hasAllowedRoleSecretRef(container.Name, env.Name, valueFrom.SecretKeyRef) {
+			return fmt.Errorf("%s environment %s valueFrom must use an allowed secretKeyRef identity and key", container.Name, env.Name)
+		}
+	}
+	return nil
+}
+
 func validateRoleEnvIsolation(source, gateway, build corev1.Container) error {
 	for _, container := range []corev1.Container{source, gateway, build} {
 		if len(container.EnvFrom) != 0 {
 			return fmt.Errorf("%s must not use envFrom", container.Name)
+		}
+		if err := validateRoleValueFrom(container); err != nil {
+			return err
 		}
 	}
 	for _, env := range source.Env {
@@ -248,6 +301,11 @@ func validateVolumeIsolation(job *batchv1.Job, source, gateway, build corev1.Con
 	return nil
 }
 
+func hasAuthenticatedGatewayProbe(probe *corev1.Probe) bool {
+	return probe != nil && probe.Exec != nil && probe.HTTPGet == nil && probe.TCPSocket == nil && probe.GRPC == nil &&
+		slices.Equal(probe.Exec.Command, []string{"/bin/sh", "-c", gatewayProbeCommand})
+}
+
 func validateImagebuilderJobTemplate(job *batchv1.Job) error {
 	if job == nil {
 		return fmt.Errorf("job template is empty")
@@ -264,6 +322,9 @@ func validateImagebuilderJobTemplate(job *batchv1.Job) error {
 	restartPolicy := job.Spec.Template.Spec.RestartPolicy
 	if restartPolicy != corev1.RestartPolicyNever && restartPolicy != corev1.RestartPolicyOnFailure {
 		return fmt.Errorf("job template restartPolicy must be Never or OnFailure")
+	}
+	if job.Spec.Template.Spec.ShareProcessNamespace != nil && *job.Spec.Template.Spec.ShareProcessNamespace {
+		return fmt.Errorf("job template must not enable shareProcessNamespace")
 	}
 
 	source := job.Spec.Template.Spec.InitContainers[0]
@@ -287,8 +348,14 @@ func validateImagebuilderJobTemplate(job *batchv1.Job) error {
 	if gateway.StartupProbe == nil {
 		return fmt.Errorf("%s requires a startupProbe", gatewayContainerName)
 	}
+	if !hasAuthenticatedGatewayProbe(gateway.StartupProbe) {
+		return fmt.Errorf("%s startupProbe must use the authenticated loopback /v2/ exec probe", gatewayContainerName)
+	}
 	if gateway.ReadinessProbe == nil {
 		return fmt.Errorf("%s requires a readinessProbe", gatewayContainerName)
+	}
+	if !hasAuthenticatedGatewayProbe(gateway.ReadinessProbe) {
+		return fmt.Errorf("%s readinessProbe must use the authenticated loopback /v2/ exec probe", gatewayContainerName)
 	}
 	for _, container := range []corev1.Container{source, gateway, build} {
 		if container.Image != "" {

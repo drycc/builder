@@ -80,10 +80,16 @@ spec:
                   key: password
           startupProbe:
             exec:
-              command: ["/bin/true"]
+              command:
+                - /bin/sh
+                - -c
+                - 'curl -s -o /dev/null -u "${GATEWAY_USER}:${GATEWAY_PASS}" "http://${GATEWAY_HOST}/v2/"'
           readinessProbe:
             exec:
-              command: ["/bin/true"]
+              command:
+                - /bin/sh
+                - -c
+                - 'curl -s -o /dev/null -u "${GATEWAY_USER}:${GATEWAY_PASS}" "http://${GATEWAY_HOST}/v2/"'
           volumeMounts:
             - name: drycc-registry-tls
               mountPath: /etc/imagebuilder/tls
@@ -298,6 +304,13 @@ func TestValidateImagebuilderJobTemplateRequiresNamedRolesAndIsolation(t *testin
 			mutate:        func(job *batchv1.Job) { job.Spec.Template.Spec.InitContainers[1].ReadinessProbe = nil },
 			errorContains: "readinessProbe",
 		},
+		"shared process namespace": {
+			mutate: func(job *batchv1.Job) {
+				shared := true
+				job.Spec.Template.Spec.ShareProcessNamespace = &shared
+			},
+			errorContains: "shareProcessNamespace",
+		},
 		"template image": {
 			mutate:        func(job *batchv1.Job) { job.Spec.Template.Spec.InitContainers[1].Image = "should-not-be-set" },
 			errorContains: "must not set images",
@@ -372,6 +385,156 @@ func TestValidateImagebuilderJobTemplateRequiresNamedRolesAndIsolation(t *testin
 			err := validateImagebuilderJobTemplate(job)
 			require.Error(t, err)
 			assert.Contains(t, err.Error(), test.errorContains)
+		})
+	}
+}
+
+func setTemplateSecretRef(t *testing.T, container *corev1.Container, name, secretName, key string) {
+	t.Helper()
+	for index := range container.Env {
+		if container.Env[index].Name == name {
+			container.Env[index].Value = ""
+			container.Env[index].ValueFrom = &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+				LocalObjectReference: corev1.LocalObjectReference{Name: secretName}, Key: key,
+			}}
+			return
+		}
+	}
+	t.Fatalf("%s has no environment variable %s", container.Name, name)
+}
+
+func TestValidateImagebuilderJobTemplateRejectsBuildValueFrom(t *testing.T) {
+	valueSources := map[string]*corev1.EnvVarSource{
+		"secret": {SecretKeyRef: &corev1.SecretKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "registry-secret"}, Key: "password",
+		}},
+		"configMap": {ConfigMapKeyRef: &corev1.ConfigMapKeySelector{
+			LocalObjectReference: corev1.LocalObjectReference{Name: "imagebuilder-config"}, Key: "lifecycle",
+		}},
+		"field":         {FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}},
+		"resourceField": {ResourceFieldRef: &corev1.ResourceFieldSelector{ContainerName: buildContainerName, Resource: "limits.memory"}},
+	}
+	for name, valueSource := range valueSources {
+		t.Run(name, func(t *testing.T) {
+			job := templateForConstruction(t)
+			_, _, build := jobRoles(t, job)
+			build.Env = append(build.Env, corev1.EnvVar{Name: "STATIC_KEY", ValueFrom: valueSource})
+			err := validateImagebuilderJobTemplate(job)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "STATIC_KEY")
+			assert.Contains(t, err.Error(), "valueFrom")
+		})
+	}
+}
+
+func TestValidateImagebuilderJobTemplateRequiresCanonicalGatewayProbes(t *testing.T) {
+	for _, probeName := range []string{"startupProbe", "readinessProbe"} {
+		for _, mutation := range []struct {
+			name    string
+			command []string
+		}{
+			{name: "true exec", command: []string{"/bin/true"}},
+			{name: "unauthenticated loopback v2", command: []string{"/bin/sh", "-c", `curl -s -o /dev/null "http://${GATEWAY_HOST}/v2/"`}},
+			{name: "authenticated wrong path", command: []string{"/bin/sh", "-c", `curl -s -o /dev/null -u "${GATEWAY_USER}:${GATEWAY_PASS}" "http://${GATEWAY_HOST}/healthz"`}},
+			{name: "authenticated remote registry", command: []string{"/bin/sh", "-c", `curl -s -o /dev/null -u "${GATEWAY_USER}:${GATEWAY_PASS}" "https://drycc-registry:5000/v2/"`}},
+		} {
+			t.Run(probeName+" "+mutation.name, func(t *testing.T) {
+				job := templateForConstruction(t)
+				_, gateway, _ := jobRoles(t, job)
+				probe := gateway.StartupProbe
+				if probeName == "readinessProbe" {
+					probe = gateway.ReadinessProbe
+				}
+				probe.Exec = &corev1.ExecAction{Command: mutation.command}
+				err := validateImagebuilderJobTemplate(job)
+				require.Error(t, err)
+				assert.Contains(t, err.Error(), probeName)
+				assert.Contains(t, err.Error(), "authenticated loopback /v2/ exec")
+			})
+		}
+	}
+}
+
+func TestValidateImagebuilderJobTemplateSecretRefContract(t *testing.T) {
+	t.Run("supported internal and external refs are accepted", func(t *testing.T) {
+		job := templateForConstruction(t)
+		source, gateway, _ := jobRoles(t, job)
+		for _, ref := range []struct {
+			container *corev1.Container
+			name      string
+			key       string
+		}{
+			{source, "DRYCC_STORAGE_BUCKET", "storage-bucket"},
+			{source, "DRYCC_STORAGE_ENDPOINT", "storage-endpoint"},
+			{source, "DRYCC_STORAGE_ACCESSKEY", "storage-accesskey"},
+			{source, "DRYCC_STORAGE_SECRETKEY", "storage-secretkey"},
+			{source, "DRYCC_STORAGE_PATH_STYLE", "storage-path-style"},
+			{gateway, "DRYCC_REGISTRY_HOST", "registry-host"},
+			{gateway, "DRYCC_REGISTRY_USERNAME", "registry-username"},
+			{gateway, "DRYCC_REGISTRY_PASSWORD", "registry-password"},
+		} {
+			setTemplateSecretRef(t, ref.container, ref.name, "builder-secret", ref.key)
+		}
+		require.NoError(t, validateImagebuilderJobTemplate(job))
+	})
+
+	for _, mutation := range []struct {
+		name       string
+		gateway    bool
+		envName    string
+		secretName string
+		key        string
+	}{
+		{name: "source wrong-role registry Secret", envName: "DRYCC_STORAGE_ACCESSKEY", secretName: "registry-secret", key: "password"},
+		{name: "source aliased storage Secret", envName: "DRYCC_STORAGE_SECRETKEY", secretName: "storage-creds-alias", key: "secretkey"},
+		{name: "source bucket wrong key", envName: "DRYCC_STORAGE_BUCKET", secretName: "builder-secret", key: "storage-endpoint"},
+		{name: "source endpoint wrong-role key", envName: "DRYCC_STORAGE_ENDPOINT", secretName: "builder-secret", key: "registry-host"},
+		{name: "source path style wrong key", envName: "DRYCC_STORAGE_PATH_STYLE", secretName: "builder-secret", key: "storage-bucket"},
+		{name: "gateway wrong-role storage Secret", gateway: true, envName: "DRYCC_REGISTRY_USERNAME", secretName: "storage-creds", key: "accesskey"},
+		{name: "gateway aliased registry Secret", gateway: true, envName: "DRYCC_REGISTRY_PASSWORD", secretName: "registry-secret-alias", key: "password"},
+		{name: "gateway host wrong-role key", gateway: true, envName: "DRYCC_REGISTRY_HOST", secretName: "builder-secret", key: "storage-endpoint"},
+		{name: "gateway internal username password swap", gateway: true, envName: "DRYCC_REGISTRY_USERNAME", secretName: "registry-secret", key: "password"},
+		{name: "gateway external password username swap", gateway: true, envName: "DRYCC_REGISTRY_PASSWORD", secretName: "builder-secret", key: "registry-username"},
+	} {
+		t.Run(mutation.name, func(t *testing.T) {
+			job := templateForConstruction(t)
+			source, gateway, _ := jobRoles(t, job)
+			container := source
+			if mutation.gateway {
+				container = gateway
+			}
+			setTemplateSecretRef(t, container, mutation.envName, mutation.secretName, mutation.key)
+			err := validateImagebuilderJobTemplate(job)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), mutation.envName)
+			assert.Contains(t, err.Error(), "secretKeyRef")
+		})
+	}
+
+	for _, mutation := range []struct {
+		name    string
+		gateway bool
+		envName string
+	}{
+		{name: "source non-secret fieldRef", envName: "DRYCC_STORAGE_BUCKET"},
+		{name: "gateway non-secret fieldRef", gateway: true, envName: "DRYCC_REGISTRY_HOST"},
+	} {
+		t.Run(mutation.name, func(t *testing.T) {
+			job := templateForConstruction(t)
+			source, gateway, _ := jobRoles(t, job)
+			container := source
+			if mutation.gateway {
+				container = gateway
+			}
+			for index := range container.Env {
+				if container.Env[index].Name == mutation.envName {
+					container.Env[index].ValueFrom = &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}
+				}
+			}
+			err := validateImagebuilderJobTemplate(job)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), mutation.envName)
+			assert.Contains(t, err.Error(), "secretKeyRef")
 		})
 	}
 }
