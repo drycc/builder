@@ -7,7 +7,11 @@ metadata:
 data:
   job.yaml: |
     {{- if .Values.config.jobTemplate }}
-    {{- tpl .Values.config.jobTemplate . | nindent 4 }}
+    {{- $jobTemplate := tpl .Values.config.jobTemplate . }}
+    {{- include "builder.validateImagebuilderJobTemplate" $jobTemplate }}
+    {{- $jobTemplate | nindent 4 }}
     {{- else }}
-    {{- .Files.Get "files/job.yaml" | nindent 4 }}
+    {{- $jobTemplate := tpl (.Files.Get "files/job.yaml") . }}
+    {{- include "builder.validateImagebuilderJobTemplate" $jobTemplate }}
+    {{- $jobTemplate | nindent 4 }}
     {{- end }}

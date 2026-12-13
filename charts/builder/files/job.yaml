@@ -9,8 +9,54 @@ spec:
       restartPolicy: Never
       automountServiceAccountToken: false
       nodeSelector: {}
+      initContainers:
+        - name: drycc-imagebuilder-source
+          command: ["init-stack"]
+          args: ["/bin/sh", "-c", "exec /imagebuilder/prebuild /imagebuilder/fetch-source"]
+          imagePullPolicy: Always
+          env:
+{{- include "builder.imagebuilderStorageEnvs" . | nindent 12 }}
+          volumeMounts:
+            - name: imagebuilder-source
+              mountPath: /workspace
+        - name: drycc-imagebuilder-registry
+          command: ["init-stack"]
+          args: ["/bin/sh", "-c", "exec /imagebuilder/prebuild /imagebuilder/registry"]
+          imagePullPolicy: Always
+          restartPolicy: Always
+          env:
+            - name: GATEWAY_HOST
+              value: "127.0.0.1:{{ .Values.registry.proxy.port }}"
+{{- include "builder.imagebuilderRegistryEnvs" . | nindent 12 }}
+          startupProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - 'curl -s -o /dev/null -u "${GATEWAY_USER}:${GATEWAY_PASS}" "http://${GATEWAY_HOST}/v2/"'
+            periodSeconds: 1
+            timeoutSeconds: 5
+            failureThreshold: 60
+          readinessProbe:
+            exec:
+              command:
+                - /bin/sh
+                - -c
+                - 'curl -s -o /dev/null -u "${GATEWAY_USER}:${GATEWAY_PASS}" "http://${GATEWAY_HOST}/v2/"'
+            periodSeconds: 5
+            timeoutSeconds: 5
+          volumeMounts:
+{{- if .Values.registry.enabled }}
+            - name: drycc-registry-tls
+              mountPath: /etc/imagebuilder/tls
+              readOnly: true
+{{- else }}
+            []
+{{- end }}
       containers:
         - name: drycc-imagebuilder
+          command: ["init-stack"]
+          args: ["/bin/sh", "-c", "exec /imagebuilder/prebuild /imagebuilder/build"]
           imagePullPolicy: Always
           securityContext:
             privileged: true
@@ -23,11 +69,33 @@ spec:
               cpu: "4"
               memory: 8Gi
               ephemeral-storage: 20Gi
+          env:
+            - name: GATEWAY_HOST
+              value: "127.0.0.1:{{ .Values.registry.proxy.port }}"
           volumeMounts:
             - name: imagebuilder-config
               mountPath: /etc/imagebuilder
               readOnly: true
+            - name: imagebuilder-source
+              mountPath: /workspace
       volumes:
         - name: imagebuilder-config
           configMap:
             name: imagebuilder-config
+            items:
+              - key: buildpacks
+                path: buildpacks
+              - key: lifecycle
+                path: lifecycle
+              - key: registries.conf
+                path: registries.conf
+        - name: imagebuilder-source
+          emptyDir: {}
+{{- if .Values.registry.enabled }}
+        - name: drycc-registry-tls
+          secret:
+            secretName: drycc-registry-tls
+            items:
+              - key: ca.crt
+                path: ca.crt
+{{- end }}

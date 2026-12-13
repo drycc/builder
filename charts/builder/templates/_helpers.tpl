@@ -161,3 +161,94 @@ env:
 {{- end }}
 
 {{- end }}
+
+{{- define "builder.imagebuilderStorageEnvs" }}
+{{- if .Values.storageEndpoint }}
+- name: DRYCC_STORAGE_BUCKET
+  valueFrom:
+    secretKeyRef:
+      name: builder-secret
+      key: storage-bucket
+- name: DRYCC_STORAGE_ENDPOINT
+  valueFrom:
+    secretKeyRef:
+      name: builder-secret
+      key: storage-endpoint
+- name: DRYCC_STORAGE_ACCESSKEY
+  valueFrom:
+    secretKeyRef:
+      name: builder-secret
+      key: storage-accesskey
+- name: DRYCC_STORAGE_SECRETKEY
+  valueFrom:
+    secretKeyRef:
+      name: builder-secret
+      key: storage-secretkey
+- name: DRYCC_STORAGE_PATH_STYLE
+  valueFrom:
+    secretKeyRef:
+      name: builder-secret
+      key: storage-path-style
+{{- else if .Values.storage.enabled }}
+- name: DRYCC_STORAGE_BUCKET
+  value: "builder"
+- name: DRYCC_STORAGE_ENDPOINT
+  value: "http://drycc-storage:9000"
+- name: DRYCC_STORAGE_ACCESSKEY
+  valueFrom:
+    secretKeyRef:
+      name: storage-creds
+      key: accesskey
+- name: DRYCC_STORAGE_SECRETKEY
+  valueFrom:
+    secretKeyRef:
+      name: storage-creds
+      key: secretkey
+- name: DRYCC_STORAGE_PATH_STYLE
+  value: "true"
+{{- end }}
+{{- end }}
+
+{{- define "builder.imagebuilderRegistryEnvs" }}
+- name: DRYCC_REGISTRY_LOCATION
+  value: {{ ternary "on-cluster" "off-cluster" .Values.registry.enabled | quote }}
+{{- if .Values.registryHost }}
+- name: DRYCC_REGISTRY_HOST
+  valueFrom:
+    secretKeyRef:
+      name: builder-secret
+      key: registry-host
+- name: DRYCC_REGISTRY_USERNAME
+  valueFrom:
+    secretKeyRef:
+      name: builder-secret
+      key: registry-username
+- name: DRYCC_REGISTRY_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: builder-secret
+      key: registry-password
+{{- else if .Values.registry.enabled }}
+- name: DRYCC_REGISTRY_HOST
+  value: drycc-registry:5000
+- name: DRYCC_REGISTRY_USERNAME
+  valueFrom:
+    secretKeyRef:
+      name: registry-secret
+      key: username
+- name: DRYCC_REGISTRY_PASSWORD
+  valueFrom:
+    secretKeyRef:
+      name: registry-secret
+      key: password
+{{- end }}
+{{- end }}
+
+{{- define "builder.validateImagebuilderJobTemplate" }}
+{{- $job := fromYaml . }}
+{{- $initContainers := dig "spec" "template" "spec" "initContainers" (list) $job }}
+{{- $containers := dig "spec" "template" "spec" "containers" (list) $job }}
+{{- if or (ne (len $initContainers) 2) (ne (len $containers) 1) }}
+{{- fail "config.jobTemplate requires two init containers and one main container; legacy single-container templates are not supported" }}
+{{- end }}
+{{- end }}
