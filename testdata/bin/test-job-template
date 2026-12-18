@@ -50,7 +50,7 @@ render_chart() {
   local output="$1"
   shift
   helm template "${TMP_DIR}/chart" \
-    --set global.certManagerEnabled=false \
+    --set global.certificateIssuer=selfSigned \
     "$@" > "${output}"
   extract_job "${output}" "${output}.job"
   extract_role "${output}.job" drycc-imagebuilder-source "${output}.source"
@@ -102,7 +102,7 @@ assert_three_role_job() {
 mkdir -p "${TMP_DIR}/chart"
 cp -a "${REPO_ROOT}/charts/builder/." "${TMP_DIR}/chart/"
 helm dependency build "${TMP_DIR}/chart" > "${TMP_DIR}/dependency.log"
-helm lint "${TMP_DIR}/chart" --set global.certManagerEnabled=false > "${TMP_DIR}/lint.log"
+helm lint "${TMP_DIR}/chart" --set global.certificateIssuer=selfSigned > "${TMP_DIR}/lint.log"
 
 render_chart "${TMP_DIR}/default.yaml"
 assert_contains "${TMP_DIR}/default.yaml" "name: builder-config"
@@ -182,7 +182,7 @@ spec:
 EOF
 
 if helm template "${TMP_DIR}/chart" \
-  --set global.certManagerEnabled=false \
+  --set global.certificateIssuer=selfSigned \
   --set-file config.jobTemplate="${TMP_DIR}/legacy.yaml" \
   > "${TMP_DIR}/legacy.out" 2> "${TMP_DIR}/legacy.err"; then
   echo "legacy single-container config.jobTemplate was unexpectedly accepted" >&2

@@ -36,6 +36,7 @@ spec:
           - -u
           - $(DRYCC_STORAGE_ENDPOINT),$(DRYCC_CONTROLLER_URL)
         {{- include "builder.envs" . | indent 8 }}
+        {{- include "builder.caInitContainer" . | indent 6 }}
       containers:
       - name: drycc-builder
         image: {{.Values.imageRegistry}}/{{.Values.imageOrg}}/builder:{{.Values.imageTag}}
@@ -50,6 +51,7 @@ spec:
           - containerPort: 8092
             name: healthsrv
         {{- include "builder.envs" . | indent 8 }}
+        {{- include "builder.caEnv" . | indent 8 }}
         {{- with index .Values "resources" }}
         resources:
           {{- toYaml . | nindent 10 }}
@@ -81,6 +83,7 @@ spec:
           - name: builder-config
             mountPath: /etc/builder
             readOnly: true
+        {{- include "builder.caVolumeMounts" . | indent 10 }}
       volumes:
         - name: controller-creds
           secret:
@@ -94,3 +97,4 @@ spec:
         - name: builder-config
           configMap:
             name: builder-config
+      {{- include "builder.caVolumes" . | indent 8 }}

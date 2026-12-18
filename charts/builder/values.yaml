@@ -96,3 +96,14 @@ passportUrl: ""
 passportKey: ""
 passportSecret: ""
 passportScopes: ""
+
+global:
+  # The public resolvable hostname to build your cluster with.
+  #
+  # This will be the hostname that is used to build endpoints such as "drycc.$HOSTNAME"
+  platformDomain: ""
+  # How the platform certificate is issued. Every platform endpoint serves
+  # HTTPS; the builder registers https Passport and OAuth URLs in both modes.
+  #   acme       publicly trusted certificate (public domain required)
+  #   selfSigned cert-manager self-signed certificate (private/IP names)
+  certificateIssuer: selfSigned

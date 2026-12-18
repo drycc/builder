@@ -34,11 +34,7 @@ env:
   value: http://drycc-controller-api
 {{- if .Values.passport.enabled }}
 - name: "DRYCC_PASSPORT_URL"
-{{- if .Values.global.certManagerEnabled }}
   value: https://drycc-passport.{{ .Values.global.platformDomain }}
-{{- else }}
-  value: http://drycc-passport.{{ .Values.global.platformDomain }}
-{{- end }}
 - name: DRYCC_PASSPORT_KEY
   valueFrom:
     secretKeyRef:
@@ -250,5 +246,55 @@ env:
 {{- $containers := dig "spec" "template" "spec" "containers" (list) $job }}
 {{- if or (ne (len $initContainers) 2) (ne (len $containers) 1) }}
 {{- fail "config.jobTemplate requires two init containers and one main container; legacy single-container templates are not supported" }}
+{{- end }}
+{{- end }}
+
+{{/*
+Self-signed platform TLS: the builder exchanges service tokens with Passport's
+external hostname, so it must trust the platform certificate. The bundle merges
+the image's public CA store with the platform certificate because
+SSL_CERT_FILE selects the file the Go TLS stack loads. ACME certificates are
+publicly trusted, so nothing is injected in that mode.
+*/}}
+{{- define "builder.caEnv" }}
+{{- if eq .Values.global.certificateIssuer "selfSigned" }}
+- name: SSL_CERT_FILE
+  value: /ca-bundle/drycc-ca.crt
+{{- end }}
+{{- end }}
+
+{{- define "builder.caInitContainer" }}
+{{- if eq .Values.global.certificateIssuer "selfSigned" }}
+- name: drycc-builder-ca-bundle
+  image: {{ .Values.imageRegistry }}/{{ .Values.imageOrg }}/builder:{{ .Values.imageTag }}
+  imagePullPolicy: {{ .Values.imagePullPolicy }}
+  command:
+  - sh
+  - -c
+  - cat /etc/ssl/certs/ca-certificates.crt /certs/tls.crt > /ca-bundle/drycc-ca.crt
+  volumeMounts:
+  - name: drycc-tls
+    mountPath: /certs
+    readOnly: true
+  - name: ca-bundle
+    mountPath: /ca-bundle
+{{- end }}
+{{- end }}
+
+{{- define "builder.caVolumeMounts" }}
+{{- if eq .Values.global.certificateIssuer "selfSigned" }}
+- name: ca-bundle
+  mountPath: /ca-bundle
+  readOnly: true
+{{- end }}
+{{- end }}
+
+{{- define "builder.caVolumes" }}
+{{- if eq .Values.global.certificateIssuer "selfSigned" }}
+- name: drycc-tls
+  secret:
+    secretName: drycc-tls
+- name: ca-bundle
+  emptyDir: {}
 {{- end }}
 {{- end }}

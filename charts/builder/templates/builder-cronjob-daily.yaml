@@ -24,9 +24,22 @@ spec:
             nodeAffinity: {{- include "common.affinities.nodes" (dict "type" .Values.nodeAffinityPreset.type "key" .Values.nodeAffinityPreset.key "values" .Values.nodeAffinityPreset.values ) | nindent 14 }}
           serviceAccount: drycc-builder
           restartPolicy: OnFailure
+          {{- if eq .Values.global.certificateIssuer "selfSigned" }}
+          initContainers:
+          {{- include "builder.caInitContainer" . | indent 10 }}
+          {{- end }}
           containers:
           - name: token-refresher
             image: {{ .Values.imageRegistry }}/{{ .Values.imageOrg }}/builder:{{ .Values.imageTag }}
             imagePullPolicy: {{ .Values.imagePullPolicy }}
             args: ["/usr/bin/boot", "refresh-token"]
             {{- include "builder.envs" . | indent 12 }}
+            {{- include "builder.caEnv" . | indent 12 }}
+            {{- if eq .Values.global.certificateIssuer "selfSigned" }}
+            volumeMounts:
+            {{- include "builder.caVolumeMounts" . | indent 12 }}
+            {{- end }}
+          {{- if eq .Values.global.certificateIssuer "selfSigned" }}
+          volumes:
+          {{- include "builder.caVolumes" . | indent 10 }}
+          {{- end }}
