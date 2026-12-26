@@ -1,7 +1,7 @@
 imageOrg: "drycc"
 imagePullPolicy: "Always"
 imageTag: "canary"
-imageRegistry: "registry.drycc.cc"
+imageRegistry: "registry.drycc.dev"
 
 replicas: 1
 
@@ -35,7 +35,7 @@ resources: {}
   #   memory: 30Mi
 
 nodeAffinityPreset:
-  key: "drycc.cc/node"
+  key: "drycc.dev/node"
   type: "soft"
   values:
   - "true"

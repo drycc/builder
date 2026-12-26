@@ -9,7 +9,7 @@ require (
 	github.com/aws/aws-sdk-go-v2/credentials v1.21.8
 	github.com/aws/aws-sdk-go-v2/service/ecr v1.70.1
 	github.com/distribution/distribution/v3 v3.1.3
-	github.com/drycc/controller-sdk-go v0.0.0-20261208024411-9ca539f01ceb
+	github.com/drycc/controller-sdk-go v0.0.0-20261226055457-8fcf7b0e935f
 	github.com/drycc/pkg v0.0.0-20261119022624-5732d8e5557b
 	github.com/google/uuid v1.6.0
 	github.com/kelseyhightower/envconfig v1.4.0

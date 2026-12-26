@@ -13,11 +13,11 @@ import (
 var defaultStacks = `[
 	{
         "name": "buildpack",
-        "image": "registry.drycc.cc/drycc/imagebuilder:canary"
+        "image": "registry.drycc.dev/drycc/imagebuilder:canary"
     },
     {
         "name": "container",
-        "image": "registry.drycc.cc/drycc/imagebuilder:canary"
+        "image": "registry.drycc.dev/drycc/imagebuilder:canary"
     }
 
 ]`

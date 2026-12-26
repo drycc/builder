@@ -50,6 +50,10 @@ github.com/docker/go-metrics v0.1.0 h1:r76KPNpstz+IvQKSWpYegSkkyzex0V3A1ZGVx6bhG
 github.com/docker/go-metrics v0.1.0/go.mod h1:PciI3sONtB051kXALN1JoIlpcu54E1FuPh+4DuqEzyw=
 github.com/drycc/controller-sdk-go v0.0.0-20261208024411-9ca539f01ceb h1:BxKKUjhW1F4iALVruJ+jz3lSCsb3H8wCyAx1Rn4TzII=
 github.com/drycc/controller-sdk-go v0.0.0-20261208024411-9ca539f01ceb/go.mod h1:o4uhn/JcQy/9BBZ+T8GfzzevBFv55cFoIy8kXC33aFE=
+github.com/drycc/controller-sdk-go v0.0.0-20261226055054-190bebe92094 h1:1HmSpZetSawgChVNuYZrjxeX9W0If05qtzqNN4PmoUM=
+github.com/drycc/controller-sdk-go v0.0.0-20261226055054-190bebe92094/go.mod h1:o4uhn/JcQy/9BBZ+T8GfzzevBFv55cFoIy8kXC33aFE=
+github.com/drycc/controller-sdk-go v0.0.0-20261226055457-8fcf7b0e935f h1:h8yMyfqPuwGlmA/NpB5X1IfBesAE2qfAArOhLX2niWY=
+github.com/drycc/controller-sdk-go v0.0.0-20261226055457-8fcf7b0e935f/go.mod h1:o4uhn/JcQy/9BBZ+T8GfzzevBFv55cFoIy8kXC33aFE=
 github.com/drycc/pkg v0.0.0-20261119022624-5732d8e5557b h1:J62uFTsagIZt0+rX7a5sC14cF3nBS5QTAGwZA8So/d8=
 github.com/drycc/pkg v0.0.0-20261119022624-5732d8e5557b/go.mod h1:vnRR14RSfGP8sO6c5Vg+WeRuH4yUGh/oSjp39ZC0l6w=
 github.com/emicklei/go-restful/v3 v3.13.0 h1:C4Bl2xDndpU6nJ4bc1jXd+uTmYPVUwkD6bFY/oTyCes=
